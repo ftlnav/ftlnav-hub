@@ -56,12 +56,19 @@ fn renders_typed_proxies_and_preserves_rule_precedence() -> Result<()> {
         token: &token,
         policy: PolicyName::CnWhitelistV1,
         overrides: &overrides,
+        groups: &[GroupSpec {
+            name: "Fast".to_owned(),
+            kind: GroupKind::UrlTest,
+            endpoints: Vec::new(),
+        }],
         nodes: &nodes,
         fallback_probe: Some(&probe),
     })?;
     let yaml: Value = serde_yaml::from_str(&output)?;
     assert_eq!(yaml["mode"].as_str(), Some("rule"));
     assert_eq!(yaml["allow-lan"].as_bool(), Some(false));
+    assert_eq!(yaml["proxy-groups"][2]["name"].as_str(), Some("Fast"));
+    assert_eq!(yaml["proxy-groups"][2]["type"].as_str(), Some("url-test"));
     assert!(yaml.get("tun").is_none());
     assert_eq!(yaml["proxies"][0]["type"].as_str(), Some("hysteria2"));
     assert_eq!(

@@ -5,7 +5,7 @@ use std::{
     str::FromStr,
 };
 
-use crate::rules::MAX_COMPRESSED_BYTES;
+use crate::{rules::MAX_COMPRESSED_BYTES, subscriptions::Scope};
 use anyhow::{Context, Result, bail, ensure};
 use ftlnav_spec::{ClientParameters, Endpoint, EndpointHealth, ProxyCredential, RuleSet, Secret};
 use ipnet::IpNet;
@@ -215,6 +215,89 @@ pub fn normalize_overrides(overrides: &[Override]) -> Result<Vec<Override>> {
     Ok(normalized)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupKind {
+    Select,
+    Fallback,
+    UrlTest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupSpec {
+    pub name: String,
+    pub kind: GroupKind,
+    pub endpoints: Vec<Scope>,
+}
+
+impl FromStr for GroupSpec {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let (name, parameters) = value
+            .split_once('=')
+            .context("group must be NAME=TYPE or NAME=TYPE@PAIR/ENDPOINT[+PAIR/ENDPOINT]")?;
+        let (kind, selection) = parameters.split_once('@').unwrap_or((parameters, ""));
+        let kind = match kind {
+            "select" => GroupKind::Select,
+            "fallback" => GroupKind::Fallback,
+            "url-test" => GroupKind::UrlTest,
+            _ => bail!("group type must be select, fallback or url-test"),
+        };
+        let endpoints = if selection.is_empty() {
+            Vec::new()
+        } else {
+            selection
+                .split('+')
+                .map(str::parse)
+                .collect::<Result<Vec<_>>>()?
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            kind,
+            endpoints,
+        })
+    }
+}
+
+pub fn validate_groups(groups: &[GroupSpec], scope: &[Scope]) -> Result<()> {
+    ensure!(
+        groups.len() <= 16,
+        "a subscription allows up to 16 custom groups"
+    );
+    let mut names = BTreeSet::new();
+    for group in groups {
+        let key = group.name.to_ascii_uppercase();
+        ensure!(
+            (1..=32).contains(&group.name.len())
+                && group.name.trim() == group.name
+                && group
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b' '))
+                && !matches!(
+                    key.as_str(),
+                    "PROXY"
+                        | "DIRECT"
+                        | "REJECT"
+                        | "REJECT-DROP"
+                        | "GLOBAL"
+                        | "PASS"
+                        | "COMPATIBLE"
+                        | "FTL-FALLBACK"
+                )
+                && names.insert(key),
+            "invalid, reserved or repeated proxy group name"
+        );
+        ensure!(
+            group.endpoints.len() <= 512 && group.endpoints.iter().all(|item| scope.contains(item)),
+            "proxy group endpoints must be within the subscription scope"
+        );
+    }
+    Ok(())
+}
+
 pub struct Node {
     pub pair_id: Uuid,
     pub endpoint: Endpoint,
@@ -228,6 +311,7 @@ pub struct Profile<'a> {
     pub token: &'a Secret,
     pub policy: PolicyName,
     pub overrides: &'a [Override],
+    pub groups: &'a [GroupSpec],
     pub nodes: &'a [Node],
     pub fallback_probe: Option<&'a Url>,
 }
@@ -289,14 +373,22 @@ struct Reality<'a> {
 )]
 enum ProxyGroup<'a> {
     Select {
-        name: &'static str,
+        name: &'a str,
         proxies: Vec<String>,
     },
     Fallback {
-        name: &'static str,
+        name: &'a str,
         proxies: Vec<String>,
         url: &'a str,
         interval: u32,
+    },
+    #[serde(rename = "url-test")]
+    UrlTest {
+        name: &'a str,
+        proxies: Vec<String>,
+        url: &'a str,
+        interval: u32,
+        tolerance: u32,
     },
 }
 
@@ -427,6 +519,7 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
     ensure!(profile.nodes.len() <= 512, "too many subscriber endpoints");
     let mut proxies = Vec::new();
     let mut names = Vec::new();
+    let mut scoped_names = BTreeMap::<Scope, String>::new();
     let mut seen = BTreeSet::new();
     for node in profile.nodes {
         if !node.endpoint.enabled || node.endpoint.health != EndpointHealth::Ready {
@@ -437,6 +530,13 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
             "duplicate subscriber endpoint"
         );
         let (name, proxy) = endpoint_proxy(node)?;
+        scoped_names.insert(
+            Scope {
+                pair: node.pair_id,
+                endpoint: node.endpoint.endpoint_id,
+            },
+            name.clone(),
+        );
         names.push(name);
         proxies.push(proxy);
     }
@@ -451,10 +551,56 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
         selectable.push("FTL-FALLBACK".into());
         proxy_groups.push(ProxyGroup::Fallback {
             name: "FTL-FALLBACK",
-            proxies: names,
+            proxies: names.clone(),
             url: probe.as_str(),
             interval: 300,
         });
+    }
+    for group in profile.groups {
+        let proxies = if group.endpoints.is_empty() {
+            names.clone()
+        } else {
+            group
+                .endpoints
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .iter()
+                .filter_map(|key| scoped_names.get(key).cloned())
+                .collect()
+        };
+        if proxies.is_empty() {
+            continue;
+        }
+        let name = group.name.as_str();
+        ensure!(
+            !names.iter().any(|candidate| candidate == name),
+            "proxy group name conflicts with an endpoint"
+        );
+        let probe = || {
+            profile
+                .fallback_probe
+                .map(Url::as_str)
+                .context("automatic groups need a controlled HTTPS probe")
+        };
+        let rendered = match group.kind {
+            GroupKind::Select => ProxyGroup::Select { name, proxies },
+            GroupKind::Fallback => ProxyGroup::Fallback {
+                name,
+                proxies,
+                url: probe()?,
+                interval: 300,
+            },
+            GroupKind::UrlTest => ProxyGroup::UrlTest {
+                name,
+                proxies,
+                url: probe()?,
+                interval: 300,
+                tolerance: 80,
+            },
+        };
+        selectable.push(name.to_owned());
+        proxy_groups.push(rendered);
     }
     proxy_groups.insert(
         0,

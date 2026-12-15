@@ -531,7 +531,7 @@ fn validate_mrs(set: RuleSet, compressed: &[u8]) -> Result<()> {
     );
     if ip {
         let ranges = vector(&mut data, 32)?;
-        for range in ranges.chunks_exact(32) {
+        for range in ranges.as_chunks::<32>().0 {
             let from = Ipv6Addr::from(<[u8; 16]>::try_from(&range[..16])?);
             let to = Ipv6Addr::from(<[u8; 16]>::try_from(&range[16..])?);
             ensure!(

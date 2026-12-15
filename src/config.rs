@@ -1,9 +1,22 @@
+use crate::policy::PolicyName;
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use uuid::Uuid;
+
+fn absolute_tls_file(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "expected a regular TLS file"
+    );
+    Ok(std::path::absolute(path)?)
+}
 
 pub struct InitArgs {
     pub name: String,
@@ -25,6 +38,8 @@ pub struct Config {
     pub tls_key: PathBuf,
     pub tls_ca: Option<PathBuf>,
     pub lease_secs: u64,
+    #[serde(default)]
+    pub default_policy: PolicyName,
     #[serde(default)]
     pub fallback_probe: Option<String>,
 }
@@ -57,17 +72,16 @@ impl Config {
             name,
             bind: input.bind,
             origin: origin.origin().ascii_serialization(),
-            tls_cert: input
-                .tls_cert
-                .canonicalize()
-                .context("resolve TLS certificate")?,
-            tls_key: input.tls_key.canonicalize().context("resolve TLS key")?,
+            tls_cert: absolute_tls_file(&input.tls_cert).context("resolve TLS certificate")?,
+            tls_key: absolute_tls_file(&input.tls_key).context("resolve TLS key")?,
             tls_ca: input
                 .tls_ca
-                .map(std::fs::canonicalize)
+                .as_deref()
+                .map(absolute_tls_file)
                 .transpose()
                 .context("resolve trusted CA")?,
             lease_secs,
+            default_policy: PolicyName::default(),
             fallback_probe: None,
         })
     }
@@ -93,32 +107,13 @@ impl Config {
         let url = Url::parse(&self.origin)?;
         let host = url.host_str().context("origin has no host")?;
         let host = host.trim_matches(['[', ']']);
-        let host_flag = if host.parse::<std::net::IpAddr>().is_ok() {
-            "-verify_ip"
-        } else {
-            "-verify_hostname"
-        };
-        let mut openssl = tokio::process::Command::new("openssl");
-        openssl.args(["verify", "-purpose", "sslserver", host_flag, host]);
-        if let Some(ca) = &self.tls_ca {
-            openssl.arg("-CAfile").arg(ca);
-        }
-        openssl
-            .arg("-untrusted")
-            .arg(&self.tls_cert)
-            .arg(&self.tls_cert)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let status = tokio::time::timeout(Duration::from_secs(5), openssl.status())
-            .await
-            .context("certificate verification timed out")?
-            .context("OpenSSL verify is required")?;
-        ensure!(
-            status.success(),
-            "TLS chain, validity or origin hostname did not verify"
-        );
+        ftlnav_ops::certificate::verify(
+            &self.tls_cert,
+            &self.tls_key,
+            self.tls_ca.as_deref(),
+            host,
+        )
+        .await?;
         self.tls()?;
         Ok(())
     }

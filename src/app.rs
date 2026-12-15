@@ -11,7 +11,10 @@ use ftlnav_spec::*;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -20,10 +23,34 @@ struct Data {
     accounts: Accounts,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Backup {
+    pub format: u16,
+    pub config: Config,
+    users: Vec<subscriptions::User>,
+    devices: Vec<subscriptions::Device>,
+}
+
+impl Backup {
+    pub fn settings_only(config: Config) -> Self {
+        Self {
+            format: 1,
+            config,
+            users: Vec::new(),
+            devices: Vec::new(),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Status,
+    Backup,
+    PolicyDefault,
+    SetPolicyDefault {
+        policy: policy::PolicyName,
+    },
     PairList,
     Invite,
     InviteCancel {
@@ -45,6 +72,13 @@ pub enum Command {
         id: Uuid,
         name: String,
     },
+    UserEnable {
+        id: Uuid,
+        enabled: bool,
+    },
+    UserDelete {
+        id: Uuid,
+    },
     DeviceAdd {
         user: Uuid,
         name: String,
@@ -52,6 +86,14 @@ pub enum Command {
     DeviceRename {
         id: Uuid,
         name: String,
+    },
+    DeviceEnable {
+        id: Uuid,
+        enabled: bool,
+    },
+    DeviceRevoke {
+        id: Uuid,
+        delete: bool,
     },
     SubList,
     SubCreate {
@@ -97,6 +139,52 @@ impl App {
             config,
             database,
             data,
+        })
+    }
+
+    pub fn backup(&self) -> Backup {
+        Backup {
+            format: 1,
+            config: self.config.clone(),
+            users: self.data.accounts.users.values().cloned().collect(),
+            devices: self.data.accounts.devices.values().cloned().collect(),
+        }
+    }
+
+    pub fn restore_accounts(&mut self, backup: Backup) -> Result<()> {
+        ensure!(backup.format == 1, "unsupported Hub backup format");
+        self.mutate(|_, data| {
+            ensure!(
+                data.accounts.users.is_empty()
+                    && data.accounts.devices.is_empty()
+                    && data.accounts.subscriptions.is_empty()
+                    && data.federation.list().is_empty(),
+                "backup restoration requires pristine Hub storage"
+            );
+            let mut mapping = BTreeMap::new();
+            for user in backup.users.iter().filter(|user| !user.deleting) {
+                let restored = data.accounts.add_user(&user.name)?;
+                ensure!(
+                    mapping.insert(user.id, restored.id).is_none(),
+                    "backup contains duplicate user IDs"
+                );
+            }
+            for device in backup.devices.into_iter().filter(|device| !device.revoked) {
+                if let Some(id) = mapping.get(&device.user) {
+                    let restored = data.accounts.add_device(*id, &device.name)?;
+                    if device.disabled {
+                        data.accounts.set_device_enabled(restored.id, false)?;
+                    }
+                }
+            }
+            for user in backup
+                .users
+                .into_iter()
+                .filter(|user| user.disabled && !user.deleting)
+            {
+                data.accounts.set_user_enabled(mapping[&user.id], false)?;
+            }
+            Ok(())
         })
     }
 
@@ -153,6 +241,7 @@ impl App {
             token: &token,
             policy: sub.policy,
             overrides: &sub.overrides,
+            groups: &sub.groups,
             nodes: &nodes,
             fallback_probe: probe.as_ref(),
         })
@@ -175,6 +264,15 @@ impl App {
             Command::Status => Ok(json!({"service":"running", "hub_id": self.config.hub_id, "name": self.config.name,
                 "origin": self.config.origin, "users": self.data.accounts.users.len(),
                 "devices": self.data.accounts.devices.len(), "subscriptions": self.data.accounts.subscriptions.len()})),
+            Command::Backup => Ok(serde_json::to_value(self.backup())?),
+            Command::PolicyDefault => Ok(json!({"default_policy":self.config.default_policy})),
+            Command::SetPolicyDefault { policy } => {
+                let mut config = self.config.clone();
+                config.default_policy = policy;
+                crate::store::private_write(self.database.root(), "instance.json", &serde_json::to_vec_pretty(&config)?)?;
+                self.config = config;
+                Ok(json!({"default_policy":policy}))
+            },
             Command::PairList => {
                 let catalog = self.data.federation.catalog().into_iter().map(|(pair_id, grant, endpoint)| {
                     json!({"pair_id": pair_id, "grant_id": grant.grant_id, "endpoint": endpoint})
@@ -192,20 +290,33 @@ impl App {
                 user.name = subscriptions::name(&name)?;
                 Ok(serde_json::to_value(user)?)
             }),
+            Command::UserEnable { id, enabled } => self.mutate(|_, data| Ok(serde_json::to_value(data.accounts.set_user_enabled(id, enabled)?)?)),
+            Command::UserDelete { id } => self.mutate(|_, data| {
+                let confirmed = data.accounts.delete_user(id, &data.federation)?;
+                Ok(json!({"id":id,"deleted":confirmed,"new_authentication_revocation_confirmed":confirmed}))
+            }),
             Command::DeviceAdd { user, name } => self.mutate(|_, data| Ok(serde_json::to_value(data.accounts.add_device(user, &name)?)?)),
             Command::DeviceRename { id, name } => self.mutate(|_, data| {
                 let device = data.accounts.devices.get_mut(&id).context("unknown logical device")?;
                 device.name = subscriptions::name(&name)?;
                 Ok(serde_json::to_value(device)?)
             }),
+            Command::DeviceEnable { id, enabled } => self.mutate(|_, data| Ok(serde_json::to_value(data.accounts.set_device_enabled(id, enabled)?)?)),
+            Command::DeviceRevoke { id, delete } => self.mutate(|_, data| {
+                let confirmed = data.accounts.revoke_device(id, &data.federation, delete)?;
+                Ok(json!({"id":id,"deleted":delete && confirmed,"new_authentication_revocation_confirmed":confirmed}))
+            }),
             Command::SubList => Ok(json!(self.data.accounts.subscriptions.values().map(|sub| {
                 public_subscription(sub, &self.data.federation)
             }).collect::<Vec<_>>())),
-            Command::SubCreate { device, profile } => self.mutate(|config, data| {
+            Command::SubCreate { device, mut profile } => self.mutate(|config, data| {
+                profile.policy = Some(profile.policy.unwrap_or(config.default_policy));
+                require_group_probe(config, &profile)?;
                 let (id, token) = data.accounts.create(&data.federation, device, profile)?;
                 Ok(json!({"subscription_id": id, "url": format!("{}/s/{}", config.origin, token.0)}))
             }),
-            Command::SubEdit { id, profile } => self.mutate(|_, data| {
+            Command::SubEdit { id, profile } => self.mutate(|config, data| {
+                require_group_probe(config, &profile)?;
                 let sub = data.accounts.subscriptions.get_mut(&id).context("unknown subscription")?;
                 sub.edit(&data.federation, profile)?;
                 Ok(public_subscription(sub, &data.federation))
@@ -245,7 +356,18 @@ fn public_subscription(sub: &Subscription, federation: &Federation) -> Value {
             "publishable": active, "observation": observed})
     }).collect();
     json!({"id": sub.id, "device": sub.device, "phase": sub.phase, "policy": sub.policy,
-        "overrides": sub.overrides, "scope": sub.scope, "expires_at": sub.expires_at, "bindings": bindings})
+        "overrides": sub.overrides, "scope": sub.scope, "groups":sub.groups, "expires_at": sub.expires_at, "bindings": bindings})
+}
+
+fn require_group_probe(config: &Config, profile: &ProfileEdit) -> Result<()> {
+    ensure!(
+        config.fallback_probe.is_some()
+            || profile.groups.as_ref().is_none_or(|groups| groups
+                .iter()
+                .all(|group| group.kind == policy::GroupKind::Select)),
+        "configure a controlled HTTPS fallback probe before adding automatic groups"
+    );
+    Ok(())
 }
 
 fn not_found() -> WireError {

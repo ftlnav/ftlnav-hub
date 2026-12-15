@@ -14,13 +14,17 @@ use uuid::Uuid;
 
 use crate::{
     federation::{Federation, new_token, now, token_digest},
-    policy::{Node, Override, PolicyName, normalize_overrides},
+    policy::{GroupSpec, Node, Override, PolicyName, normalize_overrides, validate_groups},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: Uuid,
     pub name: String,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub deleting: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,6 +32,10 @@ pub struct Device {
     pub id: Uuid,
     pub user: Uuid,
     pub name: String,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -62,6 +70,7 @@ pub struct ProfileEdit {
     pub policy: Option<PolicyName>,
     pub overrides: Option<Vec<Override>>,
     pub scope: Option<Vec<Scope>>,
+    pub groups: Option<Vec<GroupSpec>>,
     pub expires_at: Option<i64>,
 }
 
@@ -96,6 +105,8 @@ pub struct Subscription {
     pub device: Uuid,
     pub policy: PolicyName,
     pub overrides: Vec<Override>,
+    #[serde(default)]
+    pub groups: Vec<GroupSpec>,
     pub scope: Vec<Scope>,
     pub expires_at: i64,
     pub phase: Phase,
@@ -125,17 +136,25 @@ impl Accounts {
         let user = User {
             id: Uuid::new_v4(),
             name: name(value)?,
+            disabled: false,
+            deleting: false,
         };
         self.users.insert(user.id, user.clone());
         Ok(user)
     }
 
     pub fn add_device(&mut self, user: Uuid, value: &str) -> Result<Device> {
-        ensure!(self.users.contains_key(&user), "unknown user");
+        let owner = self.users.get(&user).context("unknown user")?;
+        ensure!(
+            !owner.disabled && !owner.deleting,
+            "user access is inactive"
+        );
         let device = Device {
             id: Uuid::new_v4(),
             user,
             name: name(value)?,
+            disabled: false,
+            revoked: false,
         };
         self.devices.insert(device.id, device.clone());
         Ok(device)
@@ -147,7 +166,10 @@ impl Accounts {
         device: Uuid,
         edit: ProfileEdit,
     ) -> Result<(Uuid, Secret)> {
-        ensure!(self.devices.contains_key(&device), "unknown logical device");
+        ensure!(
+            self.device_enabled(device),
+            "logical device or user access is inactive"
+        );
         ensure!(
             !self
                 .subscriptions
@@ -163,6 +185,7 @@ impl Accounts {
             device,
             policy: PolicyName::default(),
             overrides: Vec::new(),
+            groups: Vec::new(),
             scope: Vec::new(),
             expires_at: i64::MAX,
             phase: Phase::Active,
@@ -183,11 +206,94 @@ impl Accounts {
         // Scan the whole table so a successful match does not reveal its position.
         for sub in self.subscriptions.values() {
             let digest_match = bool::from(sub.digest.ct_eq(&wanted));
-            if digest_match && sub.is_active(instant) {
+            if digest_match && sub.is_active(instant) && self.device_enabled(sub.device) {
                 matched = Some(sub);
             }
         }
         matched
+    }
+
+    pub fn device_enabled(&self, id: Uuid) -> bool {
+        self.devices.get(&id).is_some_and(|device| {
+            !device.disabled
+                && !device.revoked
+                && self
+                    .users
+                    .get(&device.user)
+                    .is_some_and(|owner| !owner.disabled && !owner.deleting)
+        })
+    }
+
+    pub fn set_user_enabled(&mut self, id: Uuid, enabled: bool) -> Result<User> {
+        let user = self.users.get_mut(&id).context("unknown user")?;
+        ensure!(!enabled || !user.deleting, "user deletion is in progress");
+        user.disabled = !enabled;
+        Ok(user.clone())
+    }
+
+    pub fn set_device_enabled(&mut self, id: Uuid, enabled: bool) -> Result<Device> {
+        let device = self
+            .devices
+            .get_mut(&id)
+            .context("unknown logical device")?;
+        ensure!(
+            !enabled || !device.revoked,
+            "device has been permanently revoked"
+        );
+        device.disabled = !enabled;
+        Ok(device.clone())
+    }
+
+    pub fn revoke_device(
+        &mut self,
+        id: Uuid,
+        federation: &Federation,
+        delete: bool,
+    ) -> Result<bool> {
+        let device = self
+            .devices
+            .get_mut(&id)
+            .context("unknown logical device")?;
+        device.disabled = true;
+        device.revoked = true;
+        let confirmed = self.revoke_memberships(&BTreeSet::from([id]), federation);
+        if delete && confirmed {
+            self.devices.remove(&id);
+        }
+        Ok(confirmed)
+    }
+
+    pub fn delete_user(&mut self, id: Uuid, federation: &Federation) -> Result<bool> {
+        let user = self.users.get_mut(&id).context("unknown user")?;
+        user.disabled = true;
+        user.deleting = true;
+        let devices = self
+            .devices
+            .values()
+            .filter(|device| device.user == id)
+            .map(|device| device.id)
+            .collect::<BTreeSet<_>>();
+        let confirmed = self.revoke_memberships(&devices, federation);
+        if confirmed {
+            self.devices.retain(|device, _| !devices.contains(device));
+            self.users.remove(&id);
+        }
+        Ok(confirmed)
+    }
+
+    fn revoke_memberships(&mut self, devices: &BTreeSet<Uuid>, federation: &Federation) -> bool {
+        let mut confirmed = true;
+        for sub in self
+            .subscriptions
+            .values_mut()
+            .filter(|sub| devices.contains(&sub.device))
+        {
+            if sub.phase.live() {
+                sub.phase = Phase::Revoked;
+            }
+            confirmed &= sub.revocation_confirmed(federation);
+        }
+        confirmed
     }
 
     pub fn reconcile(&mut self, federation: &mut Federation, lease_secs: u64) -> Result<()> {
@@ -196,6 +302,12 @@ impl Accounts {
             "invalid authorization lease duration"
         );
         let instant = now();
+        let enabled = self
+            .devices
+            .keys()
+            .copied()
+            .filter(|id| self.device_enabled(*id))
+            .collect::<BTreeSet<_>>();
         let catalog = active_catalog(federation);
         let pairs: BTreeMap<_, _> = federation
             .list()
@@ -213,7 +325,7 @@ impl Accounts {
         for sub in self
             .subscriptions
             .values()
-            .filter(|sub| sub.is_active(instant))
+            .filter(|sub| sub.is_active(instant) && enabled.contains(&sub.device))
         {
             for binding in sub.bindings.iter().filter(|binding| !binding.retired) {
                 let Some(grant) = catalog.get(&binding.scope) else {
@@ -235,7 +347,7 @@ impl Accounts {
                 sub.phase = Phase::Revoked;
             }
 
-            let active = sub.is_active(instant);
+            let active = sub.is_active(instant) && enabled.contains(&sub.device);
             for binding in &mut sub.bindings {
                 let pair_id = binding.scope.pair;
                 let Some((pair_state, grant)) = pairs.get(&pair_id) else {
@@ -280,12 +392,11 @@ impl Accounts {
                 };
 
                 if let Some(grant) = bound {
-                    if let Some(previous) = prior {
-                        if previous.state == DesiredState::Suspended
-                            && binding.generation <= previous.generation
-                        {
-                            binding.generation = next_generation(previous.generation)?;
-                        }
+                    if let Some(previous) = prior
+                        && previous.state == DesiredState::Suspended
+                        && binding.generation <= previous.generation
+                    {
+                        binding.generation = next_generation(previous.generation)?;
                     }
                     binding.renew(instant, lease_secs, sub.expires_at, grant.expires_at);
                 } else if prior.is_none() {
@@ -441,6 +552,13 @@ impl Subscription {
             None
         };
 
+        validate_groups(
+            edit.groups.as_deref().unwrap_or(&self.groups),
+            scope.as_deref().unwrap_or(&self.scope),
+        )?;
+        if let Some(groups) = edit.groups {
+            self.groups = groups;
+        }
         if let Some(policy) = edit.policy {
             self.policy = policy;
         }
@@ -553,6 +671,26 @@ impl Subscription {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paused_accounts_and_revoked_devices_cannot_use_download_tokens() -> Result<()> {
+        let mut accounts = Accounts::default();
+        let federation = Federation::default();
+        let user = accounts.add_user("Example")?;
+        let device = accounts.add_device(user.id, "Laptop")?;
+        let (_, token) = accounts.create(&federation, device.id, ProfileEdit::default())?;
+        assert!(accounts.find(&token.0, now()).is_some());
+
+        accounts.set_user_enabled(user.id, false)?;
+        assert!(accounts.find(&token.0, now()).is_none());
+        accounts.set_user_enabled(user.id, true)?;
+        assert!(accounts.find(&token.0, now()).is_some());
+
+        assert!(accounts.revoke_device(device.id, &federation, false)?);
+        assert!(accounts.find(&token.0, now()).is_none());
+        assert!(accounts.set_device_enabled(device.id, true).is_err());
+        Ok(())
+    }
+
     use super::*;
     use ftlnav_spec::{
         ClientParameters, Endpoint, EndpointHealth, PairBegin, PairConfirm, Protocol, SyncRequest,
