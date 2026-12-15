@@ -2,14 +2,13 @@
 
 [English](README.md)
 
-计划采用 Go 与 SQLite。Hub 默认无头运行，提供 CLI、TUI 与服务接口，管理订阅、账户、设备、策略及代理资源授权关系。Hub 可独立于 Console 运行。
-
-本仓库处于初始化与架构设计阶段。实现和发布工作待开展。
+Hub 使用 Rust 与 SQLite 管理用户、逻辑设备、按范围授权的订阅和 Mihomo 路由策略。它通过本地 CLI 管理实例，通过 HTTPS 提供订阅和联邦接口。Hub 独立于 Console 运行，客户端代理流量直连选定节点。
 
 ## 设计入口
 
 - [产品设计概述](docs/design.md)
-- [公开架构草案](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/architecture.zh-CN.md)
+- [Linux x86_64 安装与运维](docs/install.md)
+- [联邦 v1 公共契约](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
 ## 许可证
 

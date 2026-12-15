@@ -1,0 +1,516 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    net::IpAddr,
+    str::FromStr,
+};
+
+use crate::rules::MAX_COMPRESSED_BYTES;
+use anyhow::{Context, Result, bail, ensure};
+use ftlnav_spec::{ClientParameters, Endpoint, EndpointHealth, ProxyCredential, RuleSet, Secret};
+use ipnet::IpNet;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyName {
+    #[default]
+    DefaultProxy,
+    DefaultDirect,
+    CnWhitelistV1,
+    GfwBlacklistV1,
+}
+
+impl PolicyName {
+    pub fn providers(self) -> Vec<RuleSet> {
+        let mut sets = vec![RuleSet::PrivateDomain, RuleSet::PrivateIp];
+        match self {
+            Self::CnWhitelistV1 => sets.extend([RuleSet::CnDomain, RuleSet::CnIp]),
+            Self::GfwBlacklistV1 => sets.push(RuleSet::GfwDomain),
+            Self::DefaultProxy | Self::DefaultDirect => {}
+        }
+        sets
+    }
+
+    fn match_target(self) -> &'static str {
+        match self {
+            Self::DefaultProxy | Self::CnWhitelistV1 => "PROXY",
+            Self::DefaultDirect | Self::GfwBlacklistV1 => "DIRECT",
+        }
+    }
+}
+
+impl fmt::Display for PolicyName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DefaultProxy => "default-proxy",
+            Self::DefaultDirect => "default-direct",
+            Self::CnWhitelistV1 => "cn-whitelist-v1",
+            Self::GfwBlacklistV1 => "gfw-blacklist-v1",
+        })
+    }
+}
+
+impl FromStr for PolicyName {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Ok(match value {
+            "default-proxy" => Self::DefaultProxy,
+            "default-direct" => Self::DefaultDirect,
+            "cn-whitelist-v1" => Self::CnWhitelistV1,
+            "gfw-blacklist-v1" => Self::GfwBlacklistV1,
+            _ => bail!("unknown routing policy"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleKind {
+    Domain,
+    DomainSuffix,
+    DomainKeyword,
+    IpCidr,
+    IpCidr6,
+}
+
+impl RuleKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Domain => "DOMAIN",
+            Self::DomainSuffix => "DOMAIN-SUFFIX",
+            Self::DomainKeyword => "DOMAIN-KEYWORD",
+            Self::IpCidr => "IP-CIDR",
+            Self::IpCidr6 => "IP-CIDR6",
+        }
+    }
+
+    fn normalize(self, value: &str) -> Result<String> {
+        let value = value.trim();
+        match self {
+            Self::Domain | Self::DomainSuffix => {
+                ensure!(valid_domain(value), "invalid domain rule value");
+                Ok(value.trim_end_matches('.').to_ascii_lowercase())
+            }
+            Self::DomainKeyword => {
+                ensure!(
+                    !value.is_empty() && value.len() <= 253 && value.bytes().all(domain_byte),
+                    "invalid domain keyword"
+                );
+                Ok(value.to_ascii_lowercase())
+            }
+            Self::IpCidr | Self::IpCidr6 => {
+                let net: IpNet = value.parse().context("invalid CIDR rule")?;
+                ensure!(
+                    matches!(
+                        (self, net),
+                        (Self::IpCidr, IpNet::V4(_)) | (Self::IpCidr6, IpNet::V6(_))
+                    ),
+                    "CIDR must match the declared address family"
+                );
+                Ok(net.trunc().to_string())
+            }
+        }
+    }
+}
+
+fn domain_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
+}
+
+fn valid_domain(value: &str) -> bool {
+    let value = value.strip_suffix('.').unwrap_or(value);
+    !value.is_empty()
+        && value.len() <= 253
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(domain_byte)
+        })
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    Reject,
+    ForceDirect,
+    ForceProxy,
+}
+
+impl RuleAction {
+    fn target(self) -> &'static str {
+        match self {
+            Self::Reject => "REJECT",
+            Self::ForceDirect => "DIRECT",
+            Self::ForceProxy => "PROXY",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Override {
+    pub kind: RuleKind,
+    pub value: String,
+    pub action: RuleAction,
+}
+
+impl Override {
+    pub fn parse(source: &str) -> Result<Self> {
+        let mut fields = source.split(',').map(str::trim);
+        let kind = match fields.next() {
+            Some("DOMAIN") => RuleKind::Domain,
+            Some("DOMAIN-SUFFIX") => RuleKind::DomainSuffix,
+            Some("DOMAIN-KEYWORD") => RuleKind::DomainKeyword,
+            Some("IP-CIDR") => RuleKind::IpCidr,
+            Some("IP-CIDR6") => RuleKind::IpCidr6,
+            _ => bail!("unsupported routing rule kind"),
+        };
+        let value = kind.normalize(fields.next().context("missing routing rule value")?)?;
+        let action = match fields.next() {
+            Some("REJECT") => RuleAction::Reject,
+            Some("FORCE_DIRECT") => RuleAction::ForceDirect,
+            Some("FORCE_PROXY") => RuleAction::ForceProxy,
+            _ => bail!("unsupported routing rule action"),
+        };
+        ensure!(fields.next().is_none(), "too many routing rule fields");
+        Ok(Self {
+            kind,
+            value,
+            action,
+        })
+    }
+}
+
+impl FromStr for Override {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+/// Normalize and deduplicate payloads before persistence or rendering. Sorting is stable so
+/// the operator's order within each action is retained.
+pub fn normalize_overrides(overrides: &[Override]) -> Result<Vec<Override>> {
+    ensure!(overrides.len() <= 1024, "too many custom rules");
+    let mut seen = BTreeMap::new();
+    let mut normalized = Vec::new();
+    for entry in overrides {
+        let value = entry.kind.normalize(&entry.value)?;
+        match seen.insert((entry.kind, value.clone()), entry.action) {
+            Some(action) if action != entry.action => bail!("conflicting custom rules"),
+            Some(_) => continue,
+            None => normalized.push(Override {
+                kind: entry.kind,
+                value,
+                action: entry.action,
+            }),
+        }
+    }
+    normalized.sort_by_key(|entry| entry.action);
+    Ok(normalized)
+}
+
+pub struct Node {
+    pub pair_id: Uuid,
+    pub endpoint: Endpoint,
+    pub credential: ProxyCredential,
+}
+
+pub struct Profile<'a> {
+    pub hub_id: Uuid,
+    pub subscription_id: Uuid,
+    pub origin: &'a Url,
+    pub token: &'a Secret,
+    pub policy: PolicyName,
+    pub overrides: &'a [Override],
+    pub nodes: &'a [Node],
+    pub fallback_probe: Option<&'a Url>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct Config<'a> {
+    mode: &'static str,
+    allow_lan: bool,
+    proxies: Vec<Proxy<'a>>,
+    proxy_groups: Vec<ProxyGroup<'a>>,
+    rule_providers: BTreeMap<&'static str, Provider>,
+    rules: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "kebab-case"
+)]
+enum Proxy<'a> {
+    Hysteria2 {
+        name: String,
+        server: &'a str,
+        port: u16,
+        password: &'a Secret,
+        sni: &'a str,
+        skip_cert_verify: bool,
+    },
+    Vless {
+        name: String,
+        server: &'a str,
+        port: u16,
+        uuid: Uuid,
+        tls: bool,
+        servername: &'a str,
+        network: &'static str,
+        client_fingerprint: &'static str,
+        reality_opts: Reality<'a>,
+        skip_cert_verify: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct Reality<'a> {
+    public_key: &'a str,
+    short_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "kebab-case"
+)]
+enum ProxyGroup<'a> {
+    Select {
+        name: &'static str,
+        proxies: Vec<String>,
+    },
+    Fallback {
+        name: &'static str,
+        proxies: Vec<String>,
+        url: &'a str,
+        interval: u32,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct Provider {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    format: &'static str,
+    behavior: &'static str,
+    url: String,
+    path: String,
+    interval: u32,
+    proxy: &'static str,
+    size_limit: usize,
+}
+
+fn client_host(value: &str) -> bool {
+    value.parse::<IpAddr>().is_ok() || valid_domain(value)
+}
+
+fn endpoint_proxy(node: &Node) -> Result<(String, Proxy<'_>)> {
+    let endpoint = &node.endpoint;
+    ensure!(
+        endpoint.advertise_port != 0 && client_host(&endpoint.advertise_host),
+        "invalid advertised endpoint"
+    );
+    let display = endpoint.display_name.trim();
+    ensure!(
+        !display.is_empty()
+            && display.chars().count() <= 100
+            && !display.chars().any(char::is_control),
+        "invalid endpoint display name"
+    );
+    let name = format!(
+        "{} · {}/{}",
+        display,
+        node.pair_id.simple(),
+        endpoint.endpoint_id.simple()
+    );
+    let server = &endpoint.advertise_host;
+    let port = endpoint.advertise_port;
+    let proxy = match (&endpoint.parameters, &node.credential) {
+        (ClientParameters::Hysteria2 { server_name }, ProxyCredential::Hysteria2 { password }) => {
+            ensure!(
+                client_host(server_name)
+                    && !password.0.is_empty()
+                    && password.0.len() <= 256
+                    && !password.0.chars().any(char::is_control),
+                "invalid Hysteria2 parameters"
+            );
+            Proxy::Hysteria2 {
+                name: name.clone(),
+                server,
+                port,
+                password,
+                sni: server_name,
+                skip_cert_verify: false,
+            }
+        }
+        (
+            ClientParameters::VlessReality {
+                server_name,
+                public_key,
+                short_id,
+            },
+            ProxyCredential::VlessReality { uuid },
+        ) => {
+            ensure!(
+                !uuid.is_nil()
+                    && valid_domain(server_name)
+                    && public_key.len() == 43
+                    && public_key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && !short_id.is_empty()
+                    && short_id.len() <= 16
+                    && short_id.len().is_multiple_of(2)
+                    && short_id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid REALITY parameters"
+            );
+            Proxy::Vless {
+                name: name.clone(),
+                server,
+                port,
+                uuid: *uuid,
+                tls: true,
+                servername: server_name,
+                network: "tcp",
+                client_fingerprint: "chrome",
+                reality_opts: Reality {
+                    public_key,
+                    short_id,
+                },
+                skip_cert_verify: false,
+            }
+        }
+        _ => bail!("endpoint and credential protocols differ"),
+    };
+    Ok((name, proxy))
+}
+
+fn https_url(value: &Url) -> bool {
+    value.scheme() == "https"
+        && value.host().is_some()
+        && value.username().is_empty()
+        && value.password().is_none()
+        && value.fragment().is_none()
+        && value.query().is_none()
+}
+
+pub fn render(profile: Profile<'_>) -> Result<String> {
+    ensure!(
+        https_url(profile.origin) && profile.origin.path() == "/",
+        "invalid HTTPS subscription origin"
+    );
+    ensure!(
+        (32..=128).contains(&profile.token.0.len())
+            && profile
+                .token
+                .0
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid subscription token"
+    );
+    ensure!(profile.nodes.len() <= 512, "too many subscriber endpoints");
+    let mut proxies = Vec::new();
+    let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    for node in profile.nodes {
+        if !node.endpoint.enabled || node.endpoint.health != EndpointHealth::Ready {
+            continue;
+        }
+        ensure!(
+            seen.insert((node.pair_id, node.endpoint.endpoint_id)),
+            "duplicate subscriber endpoint"
+        );
+        let (name, proxy) = endpoint_proxy(node)?;
+        names.push(name);
+        proxies.push(proxy);
+    }
+    ensure!(
+        !names.is_empty(),
+        "no active proxy endpoints for this subscription"
+    );
+    let mut proxy_groups = Vec::new();
+    let mut selectable = names.clone();
+    if let Some(probe) = profile.fallback_probe {
+        ensure!(https_url(probe), "invalid HTTPS fallback probe URL");
+        selectable.push("FTL-FALLBACK".into());
+        proxy_groups.push(ProxyGroup::Fallback {
+            name: "FTL-FALLBACK",
+            proxies: names,
+            url: probe.as_str(),
+            interval: 300,
+        });
+    }
+    proxy_groups.insert(
+        0,
+        ProxyGroup::Select {
+            name: "PROXY",
+            proxies: selectable,
+        },
+    );
+
+    let overrides = normalize_overrides(profile.overrides)?;
+    let mut rules: Vec<_> = overrides
+        .iter()
+        .map(|entry| {
+            format!(
+                "{},{},{}",
+                entry.kind.as_str(),
+                entry.value,
+                entry.action.target()
+            )
+        })
+        .collect();
+    let mut rule_providers = BTreeMap::new();
+    for set in profile.policy.providers() {
+        let mut url = profile.origin.clone();
+        url.set_path(&format!("/s/{}/rules/{}", profile.token.0, set.as_str()));
+        let provider = Provider {
+            kind: "http",
+            format: "mrs",
+            behavior: set.behavior(),
+            url: url.into(),
+            path: format!(
+                "./rules/{}/{}/{}.mrs",
+                profile.hub_id,
+                profile.subscription_id,
+                set.as_str()
+            ),
+            interval: 3600,
+            proxy: "DIRECT",
+            size_limit: MAX_COMPRESSED_BYTES,
+        };
+        rule_providers.insert(set.as_str(), provider);
+        let target = if set == RuleSet::GfwDomain {
+            "PROXY"
+        } else {
+            "DIRECT"
+        };
+        rules.push(format!("RULE-SET,{},{target}", set.as_str()));
+    }
+    rules.push(format!("MATCH,{}", profile.policy.match_target()));
+    serde_yaml::to_string(&Config {
+        mode: "rule",
+        allow_lan: false,
+        proxies,
+        proxy_groups,
+        rule_providers,
+        rules,
+    })
+    .context("encode Mihomo profile")
+}
+
+#[cfg(test)]
+#[path = "policy/tests.rs"]
+mod tests;

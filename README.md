@@ -2,14 +2,13 @@
 
 [简体中文](README.zh-CN.md)
 
-Go and SQLite. The planned Hub runs headlessly with CLI and TUI tools and a service interface. It manages subscriptions, accounts, devices, policies, and grants for proxy resources. Its operation is independent of Console.
-
-This repository is in initialization and architecture design. Implementation and releases are pending.
+Hub is the Rust and SQLite service for users, logical devices, scoped subscriptions and Mihomo routing policy. It manages its own instance through the local CLI and publishes its subscriptions and federation API over HTTPS. It runs independently of Console and does not carry client proxy traffic.
 
 ## Design
 
 - [Product design overview](docs/design.md)
-- [Public architecture draft](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/architecture.md)
+- [Linux x86_64 installation and operations](docs/install.md)
+- [Shared federation v1 contract](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
 ## License
 
