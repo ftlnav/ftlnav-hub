@@ -1,0 +1,17 @@
+# Local operating-system and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Development output and local data
+/bin/
+*.sqlite
+*.sqlite-*
