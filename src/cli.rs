@@ -1,13 +1,20 @@
 use crate::{
-    app::Command,
+    app::{Backup, Command},
     config::{Config, InitArgs},
-    policy::{Override, PolicyName},
+    policy::{GroupSpec, Override, PolicyName},
     service, store,
     subscriptions::{Phase, ProfileEdit, Scope},
     terminal,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use ftlnav_ops::{
+    certificate::{Certificates, Options as CertificateOptions},
+    command::{self, BackupAction, CertificateAction, ServiceAction, Update},
+    instance::{Layout, Product},
+    invitation::Invitation,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
@@ -27,6 +34,10 @@ use uuid::Uuid;
 struct Options {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    instance: Option<String>,
+    #[arg(long, global = true)]
+    profile: Option<PathBuf>,
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -54,8 +65,11 @@ enum Action {
         #[command(subcommand)]
         action: Option<SubAction>,
     },
-    /// List available routing policies.
-    Policy,
+    /// List routing policies or manage the Hub default.
+    Policy {
+        #[command(subcommand)]
+        action: Option<PolicyAction>,
+    },
     /// Inspect, refresh or import the rule data.
     Rules {
         #[command(subcommand)]
@@ -65,34 +79,64 @@ enum Action {
     Doctor,
     /// Run the HTTPS service in the foreground.
     Serve,
-    /// Show archive replacement guidance.
-    Update,
-    /// Show how to uninstall this instance.
-    Uninstall,
+    /// Discover installed named and legacy instances.
+    Instances,
+    /// Manage HTTPS certificates.
+    Cert {
+        #[command(subcommand)]
+        action: CertificateAction,
+    },
+    /// Manage the instance's systemd user service.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Back up or restore instance settings with a new Hub identity.
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+    /// Verify and install a candidate archive for this instance.
+    Update(Update),
+    /// Remove the instance's managed unit and retain its state.
+    Uninstall {
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
-#[derive(Args)]
-struct InitFlags {
+#[derive(Args, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InitFlags {
     #[arg(long)]
-    name: Option<String>,
-    #[arg(long, default_value = "127.0.0.1:8443")]
-    bind: SocketAddr,
+    pub(crate) name: Option<String>,
     #[arg(long)]
-    origin: Option<String>,
+    pub(crate) bind: Option<SocketAddr>,
     #[arg(long)]
-    tls_cert: Option<PathBuf>,
+    pub(crate) origin: Option<String>,
     #[arg(long)]
-    tls_key: Option<PathBuf>,
+    pub(crate) tls_cert: Option<PathBuf>,
     #[arg(long)]
-    tls_ca: Option<PathBuf>,
-    #[arg(long, default_value_t = ftlnav_spec::DEFAULT_LEASE_SECS)]
-    lease_secs: u64,
+    pub(crate) tls_key: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) tls_ca: Option<PathBuf>,
+    #[arg(long)]
+    lease_secs: Option<u64>,
+    #[arg(long)]
+    pub(crate) default_policy: Option<PolicyName>,
     #[arg(
         long,
         help = "Optional controlled HTTPS endpoint for the client fallback group"
     )]
     fallback_probe: Option<String>,
     #[arg(long)]
+    #[serde(skip)]
+    pub(crate) refresh_rules: bool,
+    #[arg(long)]
+    #[serde(skip)]
+    pub(crate) install_service: bool,
+    #[arg(long)]
+    #[serde(skip)]
     yes: bool,
 }
 
@@ -120,6 +164,8 @@ enum InviteAction {
     Create {
         #[arg(long)]
         output: PathBuf,
+        #[arg(long, help = "Write a raw token for a first-flight Outpost")]
+        legacy_token_file: bool,
     },
     Cancel {
         id: Uuid,
@@ -136,6 +182,15 @@ enum UserAction {
         id: Uuid,
         name: String,
     },
+    Disable {
+        id: Uuid,
+    },
+    Enable {
+        id: Uuid,
+    },
+    Delete {
+        id: Uuid,
+    },
     Device {
         #[command(subcommand)]
         action: DeviceAction,
@@ -146,9 +201,13 @@ enum UserAction {
 enum DeviceAction {
     Add { user: Uuid, name: String },
     Rename { id: Uuid, name: String },
+    Disable { id: Uuid },
+    Enable { id: Uuid },
+    Revoke { id: Uuid },
+    Delete { id: Uuid },
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct ProfileFlags {
     #[arg(long)]
     policy: Option<PolicyName>,
@@ -160,6 +219,10 @@ struct ProfileFlags {
     scope: Vec<Scope>,
     #[arg(long, conflicts_with = "scope")]
     clear_scope: bool,
+    #[arg(long = "group")]
+    groups: Vec<GroupSpec>,
+    #[arg(long, conflicts_with = "groups")]
+    clear_groups: bool,
     #[arg(long, help = "Expiration as UTC Unix seconds")]
     expires_at: Option<i64>,
 }
@@ -171,6 +234,7 @@ impl From<ProfileFlags> for ProfileEdit {
             overrides: (value.clear_overrides || !value.overrides.is_empty())
                 .then_some(value.overrides),
             scope: (value.clear_scope || !value.scope.is_empty()).then_some(value.scope),
+            groups: (value.clear_groups || !value.groups.is_empty()).then_some(value.groups),
             expires_at: value.expires_at,
         }
     }
@@ -214,6 +278,13 @@ enum SubAction {
 }
 
 #[derive(Subcommand)]
+enum PolicyAction {
+    List,
+    Default,
+    SetDefault { policy: PolicyName },
+}
+
+#[derive(Subcommand)]
 enum RulesAction {
     Status,
     Refresh,
@@ -227,6 +298,7 @@ enum RulesAction {
 pub async fn run() -> Result<()> {
     let options = Options::parse();
     let structured = options.json;
+    let interactive = !structured && terminal::interactive();
     let result = execute(options).await;
     if structured {
         match result {
@@ -238,61 +310,126 @@ pub async fn run() -> Result<()> {
             }
         }
     } else if let Some(value) = result? {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        if interactive {
+            terminal::summary(&value);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
     }
     Ok(())
 }
 
 async fn execute(options: Options) -> Result<Option<Value>> {
-    let root = options.data_dir.unwrap_or_else(default_directory);
+    let layout = Layout::resolve(Product::Hub, options.instance.as_deref(), options.data_dir)?;
+    let root = &layout.state;
+    let profile = options.profile.as_deref();
     let prompt = !options.json && terminal::interactive();
     let action = match options.action {
         Some(action) => action,
         None if prompt => match terminal::main_menu()? {
             None | Some(terminal::MenuAction::Quit) => return Ok(None),
-            Some(terminal::MenuAction::Init) => return initialize(&root, None, true).await,
+            Some(terminal::MenuAction::Init) => {
+                return initialize(&layout, profile, InitFlags::default(), true).await;
+            }
             Some(terminal::MenuAction::Status) => Action::Status,
             Some(terminal::MenuAction::Outpost) => Action::Outpost { action: None },
             Some(terminal::MenuAction::User) => Action::User { action: None },
             Some(terminal::MenuAction::Sub) => Action::Sub { action: None },
-            Some(terminal::MenuAction::Policy) => Action::Policy,
+            Some(terminal::MenuAction::Policy) => Action::Policy { action: None },
             Some(terminal::MenuAction::Rules) => Action::Rules { action: None },
             Some(terminal::MenuAction::Doctor) => Action::Doctor,
         },
         None => Action::Status,
     };
     let value = match action {
-        Action::Init(flags) => return initialize(&root, Some(flags), prompt).await,
+        Action::Init(flags) => return initialize(&layout, profile, flags, prompt).await,
         Action::Status if !root.join("admin.sock").exists() => {
             if root.join("instance.json").exists() {
-                let config: Config = store::load_private(&root, "instance.json")?;
+                let config: Config = store::load_private(root, "instance.json")?;
                 json!({"service":"stopped","hub_id":config.hub_id,"name":config.name})
             } else {
                 json!({"service":"uninitialized","next":"init"})
             }
         }
-        Action::Status => service::call(&root, Command::Status).await?,
+        Action::Status => service::call(root, Command::Status).await?,
         Action::Doctor => {
-            let config: Config = store::load_private(&root, "instance.json")?;
+            let config: Config = store::load_private(root, "instance.json")?;
             config.verify_identity().await?;
             json!({"configuration":"valid","hub_id":config.hub_id,"origin":config.origin,
                 "runtime":root.join("admin.sock").exists()})
         }
-        Action::Policy => json!([
-            "default-proxy",
-            "default-direct",
-            "cn-whitelist-v1",
-            "gfw-blacklist-v1"
-        ]),
+        Action::Policy { action } => match action.unwrap_or(PolicyAction::List) {
+            PolicyAction::List => json!([
+                "default-proxy",
+                "default-direct",
+                "cn-whitelist-v1",
+                "gfw-blacklist-v1"
+            ]),
+            PolicyAction::Default => service::call(root, Command::PolicyDefault).await?,
+            PolicyAction::SetDefault { policy } => {
+                service::call(root, Command::SetPolicyDefault { policy }).await?
+            }
+        },
         Action::Serve => {
-            service::run(&root).await?;
+            service::run(root).await?;
             return Ok(None);
         }
-        Action::Outpost { action } => outpost(&root, action.unwrap_or(OutpostAction::List)).await?,
-        Action::User { action } => user(&root, action.unwrap_or(UserAction::List)).await?,
-        Action::Sub { action } => subscription(&root, action.unwrap_or(SubAction::List)).await?,
+        Action::Outpost { action } => {
+            let action = match action {
+                Some(action) => action,
+                None if prompt => {
+                    let Some(action) = guided_outpost()? else {
+                        return Ok(None);
+                    };
+                    action
+                }
+                None => OutpostAction::List,
+            };
+            outpost(root, action).await?
+        }
+        Action::User { action } => {
+            let action = match action {
+                Some(action) => action,
+                None if prompt => {
+                    let Some(action) = guided_user()? else {
+                        return Ok(None);
+                    };
+                    action
+                }
+                None => UserAction::List,
+            };
+            user(root, action).await?
+        }
+        Action::Sub { action } => {
+            let action = match action {
+                Some(action) => action,
+                None if prompt => {
+                    let Some(action) = guided_sub()? else {
+                        return Ok(None);
+                    };
+                    action
+                }
+                None => SubAction::List,
+            };
+            subscription(root, action).await?
+        }
         Action::Rules { action } => {
-            let command = match action.unwrap_or(RulesAction::Status) {
+            let action = match action {
+                Some(value) => value,
+                None if prompt => match terminal::choose(
+                    "Rule data",
+                    &[
+                        ("status", "Status", "查看状态"),
+                        ("refresh", "Refresh", "刷新规则集"),
+                    ],
+                )? {
+                    Some("refresh") => RulesAction::Refresh,
+                    Some(_) => RulesAction::Status,
+                    None => return Ok(None),
+                },
+                None => RulesAction::Status,
+            };
+            let command = match action {
                 RulesAction::Status => Command::RulesStatus,
                 RulesAction::Refresh => Command::RulesRefresh,
                 RulesAction::Import {
@@ -303,24 +440,207 @@ async fn execute(options: Options) -> Result<Option<Value>> {
                     manifest: manifest.map(std::fs::canonicalize).transpose()?,
                 },
             };
-            service::call(&root, command).await?
+            service::call(root, command).await?
         }
-        Action::Update => {
-            json!({"available":false,"guidance":"Use the archive replacement instructions."})
-        }
-        Action::Uninstall => {
-            json!({"available":false,"guidance":"Stop only this instance, then follow the uninstall instructions."})
-        }
+        Action::Instances => json!({"instances":layout.list()?}),
+        Action::Cert { action } => command::certificate(&layout, profile, action).await?,
+        Action::Service { action } => command::service(&layout, action).await?,
+        Action::Backup { action } => match action {
+            BackupAction::Create { output } => backup_hub(&layout, &output).await?,
+            BackupAction::Restore { input } => restore_hub(&layout, &input).await?,
+        },
+        Action::Update(update) => update.execute(&layout).await?,
+        Action::Uninstall { yes } => command::uninstall(&layout, yes).await?,
     };
     Ok(Some(value))
+}
+
+fn guided_outpost() -> Result<Option<OutpostAction>> {
+    let choice = terminal::choose(
+        "Outpost",
+        &[
+            ("list", "List relationships", "查看关系"),
+            ("invite", "Create invitation file", "创建邀请文件"),
+            ("approve", "Approve comparison code", "核对配对码并批准"),
+            ("revoke", "Revoke a relationship", "撤销关系"),
+        ],
+    )?;
+    Ok(match choice {
+        Some("list") => Some(OutpostAction::List),
+        Some("invite") => {
+            terminal::input("Private invitation output path", "", true)?.map(|output| {
+                OutpostAction::Invite {
+                    action: InviteAction::Create {
+                        output: output.into(),
+                        legacy_token_file: false,
+                    },
+                }
+            })
+        }
+        Some("approve") => {
+            let Some(id) = input_id("Pending pair ID")? else {
+                return Ok(None);
+            };
+            let Some(code) = terminal::input("Comparison code from the Outpost", "", true)? else {
+                return Ok(None);
+            };
+            Some(OutpostAction::Approve { id, code })
+        }
+        Some("revoke") => {
+            let Some(id) = input_id("Pair ID")? else {
+                return Ok(None);
+            };
+            (terminal::confirm("Revoke only this Outpost relationship?")? == Some(true)).then_some(
+                OutpostAction::Revoke {
+                    id,
+                    disable_token_now: false,
+                },
+            )
+        }
+        _ => None,
+    })
+}
+
+fn guided_user() -> Result<Option<UserAction>> {
+    let choice = terminal::choose(
+        "Users and devices",
+        &[
+            ("list", "List users and devices", "查看用户和设备"),
+            ("add", "Add a user", "创建用户"),
+            ("device", "Add a device", "创建设备"),
+            ("disable", "Disable a user", "停用用户"),
+            ("enable", "Enable a user", "启用用户"),
+            ("delete", "Delete a user", "删除用户"),
+        ],
+    )?;
+    Ok(match choice {
+        Some("list") => Some(UserAction::List),
+        Some("add") => terminal::input("User name", "", true)?.map(|name| UserAction::Add { name }),
+        Some("device") => {
+            let Some(user) = input_id("User ID")? else {
+                return Ok(None);
+            };
+            terminal::input("Device name", "", true)?.map(|name| UserAction::Device {
+                action: DeviceAction::Add { user, name },
+            })
+        }
+        Some("disable") | Some("enable") | Some("delete") => {
+            let Some(id) = input_id("User ID")? else {
+                return Ok(None);
+            };
+            match choice {
+                Some("disable") => Some(UserAction::Disable { id }),
+                Some("enable") => Some(UserAction::Enable { id }),
+                _ => (terminal::confirm("Delete this user after revocation is confirmed?")?
+                    == Some(true))
+                .then_some(UserAction::Delete { id }),
+            }
+        }
+        _ => None,
+    })
+}
+
+fn guided_sub() -> Result<Option<SubAction>> {
+    let choice = terminal::choose(
+        "Subscriptions",
+        &[
+            ("list", "List subscriptions", "查看订阅"),
+            ("create", "Create a subscription", "创建订阅"),
+            ("pause", "Pause", "暂停"),
+            ("resume", "Resume", "恢复"),
+            ("rotate", "Rotate download URL", "轮换下载地址"),
+            ("credentials", "Rotate proxy credentials", "轮换代理凭据"),
+            ("revoke", "Revoke", "撤销"),
+            ("delete", "Delete", "删除"),
+        ],
+    )?;
+    let Some(choice) = choice else {
+        return Ok(None);
+    };
+    if choice == "list" {
+        return Ok(Some(SubAction::List));
+    }
+    if choice == "create" {
+        let Some(device) = input_id("Device ID")? else {
+            return Ok(None);
+        };
+        let Some(output) = terminal::input("Private subscription output path", "", true)? else {
+            return Ok(None);
+        };
+        let Some(scope) = terminal::input(
+            "Grant scopes PAIR/ENDPOINT (blank includes active grants)",
+            "",
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        let scope = scope
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::parse)
+            .collect::<Result<Vec<Scope>>>()?;
+        let profile = ProfileFlags {
+            scope,
+            ..ProfileFlags::default()
+        };
+        return Ok(Some(SubAction::Create {
+            device,
+            profile,
+            output: output.into(),
+        }));
+    }
+    let Some(id) = input_id("Subscription ID")? else {
+        return Ok(None);
+    };
+    Ok(match choice {
+        "pause" => Some(SubAction::Pause { id }),
+        "resume" => Some(SubAction::Resume { id }),
+        "rotate" => {
+            terminal::input("New private subscription output path", "", true)?.map(|output| {
+                SubAction::RotateUrl {
+                    id,
+                    output: output.into(),
+                }
+            })
+        }
+        "credentials" => (terminal::confirm("Rotate this device's proxy credentials?")?
+            == Some(true))
+        .then_some(SubAction::RotateCredentials { id }),
+        "revoke" => (terminal::confirm("Revoke this subscription?")? == Some(true))
+            .then_some(SubAction::Revoke { id }),
+        "delete" => (terminal::confirm("Delete this revoked subscription?")? == Some(true))
+            .then_some(SubAction::Delete { id }),
+        _ => None,
+    })
+}
+
+fn input_id(prompt: &str) -> Result<Option<Uuid>> {
+    terminal::input(prompt, "", true)?
+        .map(|id| Uuid::parse_str(&id).context("invalid identifier"))
+        .transpose()
 }
 
 async fn outpost(root: &Path, action: OutpostAction) -> Result<Value> {
     let command = match action {
         OutpostAction::List => Command::PairList,
         OutpostAction::Invite {
-            action: InviteAction::Create { output },
-        } => return write_capability(root, Command::Invite, &output, "invitation").await,
+            action:
+                InviteAction::Create {
+                    output,
+                    legacy_token_file,
+                },
+        } => {
+            return write_capability(
+                root,
+                Command::Invite,
+                &output,
+                "invitation",
+                !legacy_token_file,
+            )
+            .await;
+        }
         OutpostAction::Invite {
             action: InviteAction::Cancel { id },
         } => Command::InviteCancel { id },
@@ -341,12 +661,27 @@ async fn user(root: &Path, action: UserAction) -> Result<Value> {
         UserAction::List => Command::UserList,
         UserAction::Add { name } => Command::UserAdd { name },
         UserAction::Rename { id, name } => Command::UserRename { id, name },
+        UserAction::Disable { id } => Command::UserEnable { id, enabled: false },
+        UserAction::Enable { id } => Command::UserEnable { id, enabled: true },
+        UserAction::Delete { id } => Command::UserDelete { id },
         UserAction::Device {
             action: DeviceAction::Add { user, name },
         } => Command::DeviceAdd { user, name },
         UserAction::Device {
             action: DeviceAction::Rename { id, name },
         } => Command::DeviceRename { id, name },
+        UserAction::Device {
+            action: DeviceAction::Disable { id },
+        } => Command::DeviceEnable { id, enabled: false },
+        UserAction::Device {
+            action: DeviceAction::Enable { id },
+        } => Command::DeviceEnable { id, enabled: true },
+        UserAction::Device {
+            action: DeviceAction::Revoke { id },
+        } => Command::DeviceRevoke { id, delete: false },
+        UserAction::Device {
+            action: DeviceAction::Delete { id },
+        } => Command::DeviceRevoke { id, delete: true },
     };
     service::call(root, command).await
 }
@@ -367,6 +702,7 @@ async fn subscription(root: &Path, action: SubAction) -> Result<Value> {
                 },
                 &output,
                 "url",
+                false,
             )
             .await;
         }
@@ -391,64 +727,218 @@ async fn subscription(root: &Path, action: SubAction) -> Result<Value> {
             phase: Phase::Deleted,
         },
         SubAction::RotateUrl { id, output } => {
-            return write_capability(root, Command::SubRotateUrl { id }, &output, "url").await;
+            return write_capability(root, Command::SubRotateUrl { id }, &output, "url", false)
+                .await;
         }
         SubAction::RotateCredentials { id } => Command::SubRotateCredentials { id },
     };
     service::call(root, command).await
 }
 
-async fn initialize(root: &Path, flags: Option<InitFlags>, prompt: bool) -> Result<Option<Value>> {
+async fn initialize(
+    layout: &Layout,
+    profile: Option<&Path>,
+    input: InitFlags,
+    prompt: bool,
+) -> Result<Option<Value>> {
+    let root = &layout.state;
     ensure!(
-        !root.join("instance.json").exists(),
+        !root.join("instance.json").try_exists()?,
         "this Hub is already initialized"
     );
-    let yes = flags.as_ref().is_some_and(|flags| flags.yes);
-    let lease = flags
-        .as_ref()
-        .map_or(ftlnav_spec::DEFAULT_LEASE_SECS, |flags| flags.lease_secs);
-    let fallback_probe = flags
-        .as_ref()
-        .and_then(|flags| flags.fallback_probe.clone());
-    let draft = match flags {
-        Some(flags) if flags.name.is_some() || flags.yes || !prompt => InitArgs {
-            name: flags.name.context("missing --name")?,
-            bind: flags.bind,
-            origin: flags.origin.context("missing --origin")?,
-            tls_cert: flags.tls_cert.context("missing --tls-cert")?,
-            tls_key: flags.tls_key.context("missing --tls-key")?,
-            tls_ca: flags.tls_ca,
-        },
-        _ => {
-            let Some(draft) = terminal::wizard()? else {
+    let yes = input.yes;
+    let mut install_service = input.install_service;
+    let mut refresh_rules = input.refresh_rules;
+    ensure!(
+        yes || prompt,
+        "noninteractive initialization requires --yes"
+    );
+    let source = layout.profiles(profile)?;
+    let mut input = source.init(input)?;
+    if prompt && !yes {
+        if !terminal::wizard(&mut input)? {
+            return Ok(None);
+        }
+        if !install_service {
+            let Some(value) = terminal::confirm("Install and start a systemd user service?")?
+            else {
                 return Ok(None);
             };
-            draft
+            install_service = value;
         }
-    };
-    let mut config = Config::new(draft, lease)?;
-    config.set_fallback_probe(fallback_probe)?;
-    TcpListener::bind(config.bind).context("Hub HTTPS listener unavailable")?;
+        if !refresh_rules {
+            let Some(value) = terminal::confirm("Fetch the verified routing datasets now?")? else {
+                return Ok(None);
+            };
+            refresh_rules = value;
+        }
+    }
+    let origin = input.origin.context("missing --origin")?;
+    let url = reqwest::Url::parse(&origin).context("invalid HTTPS origin")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "provide an HTTPS origin without a path, credentials, query or fragment"
+    );
+    let host = url
+        .host_str()
+        .context("origin must include a hostname")?
+        .trim_matches(['[', ']']);
+    let bind = input
+        .bind
+        .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8443)));
+    ensure!(bind.port() != 0, "HTTPS listener port must be nonzero");
+    TcpListener::bind(bind).context("Hub HTTPS listener unavailable")?;
+    let managed = input.tls_cert.is_none() && input.tls_key.is_none();
+    if managed {
+        let current = Certificates::new(layout).managed_paths();
+        let guided = if prompt
+            && !yes
+            && !current.certificate.is_file()
+            && source
+                .section::<CertificateOptions>("cert")?
+                .method
+                .is_none()
+        {
+            let Some(options) = command::ask_acme(host, terminal::input, terminal::confirm)? else {
+                return Ok(None);
+            };
+            Some(options)
+        } else {
+            None
+        };
+        if !yes && terminal::confirm("Prepare TLS and initialize this Hub?")? != Some(true) {
+            return Ok(None);
+        }
+        if let Some(paths) = command::prepare_certificate(layout, profile, host, guided).await? {
+            input.tls_cert = Some(paths.certificate);
+            input.tls_key = Some(paths.key);
+            input.tls_ca = input.tls_ca.or(paths.trust_ca);
+        }
+    }
+    let mut config = Config::new(
+        InitArgs {
+            name: input.name.unwrap_or_else(|| layout.name.clone()),
+            bind,
+            origin,
+            tls_cert: input
+                .tls_cert
+                .context("use --tls-cert and --tls-key, import a certificate, or configure ACME")?,
+            tls_key: input.tls_key.context("the TLS private key is required")?,
+            tls_ca: input.tls_ca,
+        },
+        input.lease_secs.unwrap_or(ftlnav_spec::DEFAULT_LEASE_SECS),
+    )?;
+    config.default_policy = input.default_policy.unwrap_or_default();
+    config.set_fallback_probe(input.fallback_probe)?;
     config.verify_identity().await?;
-    let preview = json!({"hub_id": config.hub_id, "name": config.name, "bind":config.bind,
-        "origin":config.origin, "lease_secs":config.lease_secs});
-    if !yes {
-        ensure!(prompt, "noninteractive initialization requires --yes");
-        println!("{}", serde_json::to_string_pretty(&preview)?);
+    let preview = json!({"hub_id":config.hub_id,"name":config.name,"bind":config.bind,"origin":config.origin,
+        "lease_secs":config.lease_secs,"default_policy":config.default_policy});
+    if !yes && !managed {
+        terminal::summary(&preview);
         if terminal::confirm("Write this Hub configuration?")? != Some(true) {
             return Ok(None);
         }
     }
+    establish(layout, &config, None)?;
+    let rules = if refresh_rules {
+        match crate::rules::refresh(root).await {
+            Ok(rules) => json!({"status":"ready","version":rules}),
+            Err(_) => json!({"status":"failed","next":"rules refresh"}),
+        }
+    } else {
+        json!({"status":"pending","next":"rules refresh"})
+    };
+    let service = if install_service {
+        Some(
+            command::service(
+                layout,
+                ServiceAction::Install {
+                    enable: true,
+                    start: true,
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    Ok(Some(
+        json!({"initialized":true,"configuration":preview,"rules":rules,"managed_service":service}),
+    ))
+}
+
+fn establish(layout: &Layout, config: &Config, backup: Option<Backup>) -> Result<()> {
+    let root = &layout.state;
     store::create_directory(root)?;
     let _lock = store::service_lock(root)?;
     ensure!(
-        !root.join("instance.json").exists(),
+        !root.join("instance.json").try_exists()?,
         "this Hub is already initialized"
     );
-    store::private_write(root, "instance.json", &serde_json::to_vec_pretty(&config)?)?;
-    Ok(Some(
-        json!({"initialized":true,"configuration":preview,"next":"serve"}),
-    ))
+    let mut app = crate::app::App::open(root, config.clone())?;
+    if let Some(backup) = backup {
+        app.restore_accounts(backup)?;
+    }
+    store::private_write(root, "instance.json", &serde_json::to_vec_pretty(config)?)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BackupFile {
+    Backup(Backup),
+    Settings(Config),
+}
+
+async fn backup_hub(layout: &Layout, output: &Path) -> Result<Value> {
+    let root = &layout.state;
+    let backup = if root.join("admin.sock").try_exists()? {
+        serde_json::from_value(service::call(root, Command::Backup).await?)?
+    } else {
+        let _lock = store::service_lock(root)?;
+        let config = store::load_private(root, "instance.json")?;
+        crate::app::App::open(root, config)?.backup()
+    };
+    let bytes = serde_json::to_vec(&backup)?;
+    ensure!(
+        bytes.len() <= 256 * 1024,
+        "Hub backup exceeds the protected file size limit"
+    );
+    let mut file = create_output(output)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(
+        json!({"backup":output,"includes":"settings_and_account_metadata","requires_fresh_federation":true}),
+    )
+}
+
+async fn restore_hub(layout: &Layout, input: &Path) -> Result<Value> {
+    let backup = match command::restore::<BackupFile>(layout, input)? {
+        BackupFile::Backup(backup) => backup,
+        BackupFile::Settings(config) => Backup::settings_only(config),
+    };
+    ensure!(backup.format == 1, "unsupported Hub backup format");
+    let mut config = backup.config.clone();
+    config.hub_id = Uuid::new_v4();
+    config.verify_identity().await?;
+    TcpListener::bind(config.bind).context("Hub HTTPS listener unavailable")?;
+    establish(layout, &config, Some(backup))?;
+    Ok(json!({"restored":true,"hub_id":config.hub_id,"requires_fresh_federation":true}))
+}
+
+fn create_output(path: &Path) -> Result<std::fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context("create a new private output file")
 }
 
 async fn write_capability(
@@ -456,14 +946,9 @@ async fn write_capability(
     request: Command,
     path: &Path,
     field: &str,
+    invitation_bundle: bool,
 ) -> Result<Value> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .context("create a new private output file")?;
+    let mut file = create_output(path)?;
     let result = async {
         let mut value = service::call(root, request).await?;
         let object = value
@@ -473,7 +958,25 @@ async fn write_capability(
             .remove(field)
             .context("missing capability in protected response")?;
         let secret = secret.as_str().context("invalid capability")?;
-        file.write_all(secret.as_bytes())?;
+        if invitation_bundle {
+            let bundle = Invitation {
+                format: Invitation::FORMAT,
+                origin: object
+                    .get("origin")
+                    .and_then(Value::as_str)
+                    .context("missing invitation origin")?
+                    .to_owned(),
+                hub_id: object
+                    .get("hub_id")
+                    .and_then(Value::as_str)
+                    .context("missing invitation Hub ID")?
+                    .to_owned(),
+                token: secret.to_owned(),
+            };
+            serde_json::to_writer(&mut file, &bundle)?;
+        } else {
+            file.write_all(secret.as_bytes())?;
+        }
         file.write_all(b"\n")?;
         file.sync_all()?;
         object.insert("capability_file".into(), json!(path));
@@ -484,16 +987,4 @@ async fn write_capability(
         let _ = std::fs::remove_file(path);
     }
     result
-}
-
-fn default_directory() -> PathBuf {
-    if let Some(directory) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(directory).join("ftlnav-hub");
-    }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("state")
-        .join("ftlnav-hub")
 }

@@ -1,6 +1,6 @@
 # Install FTL Nav Hub on Linux
 
-FTL Nav Hub targets GNU/Linux x86_64. It serves Hub HTTPS and maintains its own users, logical devices, policies and federation state. Use an unprivileged service account and a separate private state directory for each instance. Hub can start before any Outpost is paired.
+FTL Nav Hub targets GNU/Linux x86_64. It serves Hub HTTPS and maintains its own users, logical devices, policies and federation state. Use an unprivileged service account and a separate private state directory for each instance. Keep the operating system's CA certificates and OpenSSL CLI available for TLS verification. Hub can start before any Outpost is paired.
 
 ## Verify and install
 
@@ -29,6 +29,29 @@ The archive name and BUILD-INFO record the checked-out source commit. Use the ac
 
 ## Initialize and serve
 
+`ftlnav-hub --instance home init` opens guided setup. `--instance` selects a named instance. `--data-dir` selects an existing directory explicitly. `instances --json` lists discovered instances. The default named state path is `~/.local/state/ftlnav-hub/home`.
+
+TOML defaults under `~/.config/ftlnav/setup.toml` and overrides in `~/.config/ftlnav/profiles/home.toml` are optional. The CLI overrides profile values. XDG environment variables and `--profile` support other locations.
+
+```toml
+[hub.init]
+name = "Home"
+bind = "127.0.0.1:28444"
+origin = "https://hub.example.test:28444"
+default_policy = "cn-whitelist-v1"
+```
+
+A managed certificate can be imported or obtained with the same Lego-backed DNS-01 or HTTP-01 configuration as Outpost. Use a private DNS token file on the authorized zone, or an existing public HTTP-01 listener. For external PEM, let the original issuer handle renewal, then restart the selected instance after updating the files.
+
+```sh
+ftlnav-hub --instance home cert import --host hub.example.test \
+  --certificate /path/to/fullchain.pem --key /path/to/privkey.pem
+ftlnav-hub --instance home init --yes --install-service --refresh-rules
+ftlnav-hub --instance home service status --json
+```
+
+See [shared TLS configuration](https://github.com/ftlnav/ftlnav-spec/tree/main/ops#certificate-backend) for profiles and staging. `cert schedule` installs the selected Hub's user timer after successful ACME issuance and managed service installation. A user manager with linger may be needed for unattended boot on your host.
+
 Use a certificate valid for the hostname in the advertised HTTPS origin. Provide the full certificate chain and matching private key. A private CA must be trusted by Outpost and clients that use Hub. Give Hub the explicit CA file with `--tls-ca` where needed for validation. Keep certificate issuance and renewal with the original certificate management service.
 
 The example binds to loopback. Substitute your own reachable origin and listening address, or arrange forwarding through a trusted HTTPS reverse proxy. Ensure the reverse proxy protects subscription capabilities and machine credentials by omitting request paths with tokens and authorization headers from logs.
@@ -52,7 +75,7 @@ ftlnav-hub --data-dir "$state" status --json
 
 ## Pair an Outpost and create a subscription
 
-Create an invitation in a restricted file. Share the invitation and Hub identity with the Outpost operator through a trusted channel. The Outpost operator initiates the pairing and selects locally granted endpoints. Check the comparison code with that operator before approving the pending pair.
+Create a restricted invitation file and pass it to the Outpost operator through a trusted channel. The file includes the Hub origin, identity and one-time token. The Outpost operator runs `hub join --invite-file FILE` and selects the locally granted endpoints. Compare the pairing codes from both operators before approving the pending pair. A first-flight Outpost can use a raw token file created with `--legacy-token-file`.
 
 ```sh
 umask 077
@@ -78,6 +101,19 @@ For an offline import, use `rules import DIR` with the expected validated files 
 
 The first-flight REALITY profile enables the `support-x25519mlkem768` key share in Mihomo. The tested upstream pairing is [Mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) and [Xray v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9). A FLClash build needs a compatible embedded core. Verify the client build and the target's TLS before adopting it.
 
+## Manage account access and client groups
+
+`policy set-default cn-whitelist-v1` sets the routing default for new subscriptions. Edit a subscription's policy and overrides with `sub edit`. Options include the mainland China whitelist, GFW blacklist, default proxy and default direct.
+
+```sh
+ftlnav-hub --instance home sub edit "$sub_id" \
+  --group 'Manual=select' --group 'Fast=url-test' --group 'Backup=fallback'
+```
+
+Automatic groups use the controlled HTTPS URL configured with `--fallback-probe`. To restrict a group, append `@PAIR_ID/ENDPOINT_ID` and use `+` between scopes. Select one of these groups under `PROXY` in the client. A group receives only nodes granted to its subscription.
+
+`user disable` or `user device disable` stops profile downloads and requests proxy suspension. Permanent device revocation prevents re-enabling that device. Repeat a requested deletion when its previous response reports pending remote revocation. Existing streams are tracked separately from new authentication.
+
 ## Optional systemd user service
 
 Stop the foreground instance before starting its systemd unit. The service runs without root. For `home`, it reads state from `~/.local/share/ftlnav-hub/home`.
@@ -90,7 +126,21 @@ systemctl --user enable --now ftlnav-hub@home.service
 systemctl --user status ftlnav-hub@home.service
 ```
 
-## Roll back or uninstall
+## Recover, update or remove one instance
+
+Use `service install --enable --start`, `service stop` and `service restart` for managed instances. Always use the same instance name and state directory.
+
+```sh
+ftlnav-hub --instance home backup create --output "$HOME/hub-backup.json"
+ftlnav-hub --instance recovered backup restore --input "$HOME/hub-backup.json"
+ftlnav-hub --instance home update --archive "$candidate_archive" --sha256 "$trusted_sha"
+ftlnav-hub --instance home update --rollback
+ftlnav-hub --instance home uninstall --yes
+```
+
+Protect the backup as private data. It contains settings and local user/device metadata. Restore to fresh storage with available listeners and certificate paths. Users, devices and the Hub get new identities. Create fresh grants and subscriptions to restore access. This recovery path does not reintroduce old pair tokens, subscription URLs or proxy credentials.
+
+## Manual rollback or uninstall
 
 Stop the selected Hub instance and verify the previous archive before reinstalling its binary and service template. Preserve the current state directory and check storage compatibility before starting an older executable. If freshness cannot be confirmed, use a fresh instance and new pairs, then resynchronize and verify authorization before publication. Old copies of subscription or pairing data can contain credentials that were later revoked.
 

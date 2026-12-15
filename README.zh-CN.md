@@ -10,6 +10,10 @@ Hub 使用 Rust 与 SQLite 管理用户、逻辑设备、按范围授权的订�
 - [Linux x86_64 安装与运维](docs/install.md)
 - [联邦 v1 公共契约](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
+## 快速开始
+
+校验并安装 Linux x86_64 候选归档，再运行 `ftlnav-hub init`，填写 HTTPS 源地址、证书和默认路由策略。Hub 可以先独立启动，之后使用私有邀请文件配对 Outpost，再创建设备与订阅。
+
 ## 许可证
 
 [Apache-2.0](LICENSE)。

@@ -3,7 +3,7 @@ Description=FTL Nav Hub instance %i
 
 [Service]
 Type=exec
-ExecStart=%h/.local/bin/ftlnav-hub --data-dir %h/.local/share/ftlnav-hub/%i serve
+ExecStart=%h/.local/bin/ftlnav-hub --instance %i serve
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
