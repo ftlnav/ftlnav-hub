@@ -503,7 +503,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=99b0a3bc7fc4a5c25343599fb956027000c8b06f#99b0a3bc7fc4a5c25343599fb956027000c8b06f"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=67723d4b51007d89a38a5aa5a1da82ab36474737#67723d4b51007d89a38a5aa5a1da82ab36474737"
 dependencies = [
  "anyhow",
  "clap",
