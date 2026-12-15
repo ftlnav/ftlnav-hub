@@ -74,6 +74,10 @@ fn renders_typed_proxies_and_preserves_rule_precedence() -> Result<()> {
         Some("12345678")
     );
     assert_eq!(
+        yaml["proxies"][1]["reality-opts"]["support-x25519mlkem768"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
         yaml["proxies"][1]["skip-cert-verify"].as_bool(),
         Some(false)
     );

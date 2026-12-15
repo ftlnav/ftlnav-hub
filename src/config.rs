@@ -25,6 +25,7 @@ pub struct Config {
     pub tls_key: PathBuf,
     pub tls_ca: Option<PathBuf>,
     pub lease_secs: u64,
+    #[serde(default)]
     pub fallback_probe: Option<String>,
 }
 
@@ -128,7 +129,11 @@ impl Config {
             .collect::<Result<Vec<_>, _>>()
             .context("decode TLS certificate chain")?;
         let key = PrivateKeyDer::from_pem_file(&self.tls_key).context("decode private TLS key")?;
-        let mut server = rustls::ServerConfig::builder()
+        // Keep the server on the implementation selected by the locked ring feature.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certificates, key)
             .context("TLS certificate and key do not match")?;

@@ -277,6 +277,7 @@ enum Proxy<'a> {
 struct Reality<'a> {
     public_key: &'a str,
     short_id: &'a str,
+    support_x25519mlkem768: bool,
 }
 
 #[derive(Serialize)]
@@ -388,6 +389,7 @@ fn endpoint_proxy(node: &Node) -> Result<(String, Proxy<'_>)> {
                 reality_opts: Reality {
                     public_key,
                     short_id,
+                    support_x25519mlkem768: true,
                 },
                 skip_cert_verify: false,
             }

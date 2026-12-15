@@ -76,6 +76,8 @@ ftlnav-hub --data-dir "$state" sub list --json
 
 For an offline import, use `rules import DIR` with the expected validated files and their manifest. Confirm the subscription has applied credentials before testing in an isolated FLClash or Mihomo profile. Import the URL from the restricted output file and use rule mode. Keep subscription URLs private and separately confirm data-plane denial after revocation, since clients may keep a previously downloaded configuration.
 
+The first-flight REALITY profile enables the `support-x25519mlkem768` key share in Mihomo. The tested upstream pairing is [Mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) and [Xray v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9). A FLClash build needs a compatible embedded core. Verify the client build and the target's TLS before adopting it.
+
 ## Optional systemd user service
 
 Stop the foreground instance before starting its systemd unit. The service runs without root. For `home`, it reads state from `~/.local/share/ftlnav-hub/home`.
