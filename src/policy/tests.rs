@@ -70,6 +70,10 @@ fn renders_typed_proxies_and_preserves_rule_precedence() -> Result<()> {
     );
     assert_eq!(yaml["proxies"][1]["type"].as_str(), Some("vless"));
     assert_eq!(
+        yaml["proxies"][1]["flow"].as_str(),
+        Some("xtls-rprx-vision")
+    );
+    assert_eq!(
         yaml["proxies"][1]["reality-opts"]["short-id"].as_str(),
         Some("12345678")
     );

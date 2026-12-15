@@ -266,6 +266,7 @@ enum Proxy<'a> {
         tls: bool,
         servername: &'a str,
         network: &'static str,
+        flow: &'static str,
         client_fingerprint: &'static str,
         reality_opts: Reality<'a>,
         skip_cert_verify: bool,
@@ -385,6 +386,7 @@ fn endpoint_proxy(node: &Node) -> Result<(String, Proxy<'_>)> {
                 tls: true,
                 servername: server_name,
                 network: "tcp",
+                flow: "xtls-rprx-vision",
                 client_fingerprint: "chrome",
                 reality_opts: Reality {
                     public_key,
