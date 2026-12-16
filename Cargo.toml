@@ -10,7 +10,7 @@ anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
-ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "acec283c2d67b1272b404cfa47d5648b5432092a" }
+ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "dd95e0c35bb9aa96804e12a86d18e6395b23d085" }
 ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "629accd35ab25931418da210043e5d99752ac502" }
 getrandom = "0.3"
 hex = "0.4"
