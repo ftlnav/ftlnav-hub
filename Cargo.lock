@@ -541,7 +541,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=acec283c2d67b1272b404cfa47d5648b5432092a#acec283c2d67b1272b404cfa47d5648b5432092a"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=dd95e0c35bb9aa96804e12a86d18e6395b23d085#dd95e0c35bb9aa96804e12a86d18e6395b23d085"
 dependencies = [
  "anyhow",
  "axum",
