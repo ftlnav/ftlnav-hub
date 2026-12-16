@@ -320,17 +320,13 @@ pub async fn run() -> Result<()> {
 }
 
 async fn execute(options: Options) -> Result<Option<Value>> {
-    let layout = Layout::resolve(Product::Hub, options.instance.as_deref(), options.data_dir)?;
-    let root = &layout.state;
     let profile = options.profile.as_deref();
     let prompt = !options.json && terminal::interactive();
     let action = match options.action {
         Some(action) => action,
         None if prompt => match terminal::main_menu()? {
             None | Some(terminal::MenuAction::Quit) => return Ok(None),
-            Some(terminal::MenuAction::Init) => {
-                return initialize(&layout, profile, InitFlags::default(), true).await;
-            }
+            Some(terminal::MenuAction::Init) => Action::Init(InitFlags::default()),
             Some(terminal::MenuAction::Status) => Action::Status,
             Some(terminal::MenuAction::Outpost) => Action::Outpost { action: None },
             Some(terminal::MenuAction::User) => Action::User { action: None },
@@ -341,6 +337,20 @@ async fn execute(options: Options) -> Result<Option<Value>> {
         },
         None => Action::Status,
     };
+    let instance = if matches!(&action, Action::Init(flags) if !flags.yes)
+        && prompt
+        && options.instance.is_none()
+        && options.data_dir.is_none()
+    {
+        let Some(instance) = terminal::input("Instance name", "default", true)? else {
+            return Ok(None);
+        };
+        Some(instance)
+    } else {
+        options.instance
+    };
+    let layout = Layout::resolve(Product::Hub, instance.as_deref(), options.data_dir)?;
+    let root = &layout.state;
     let value = match action {
         Action::Init(flags) => return initialize(&layout, profile, flags, prompt).await,
         Action::Status if !root.join("admin.sock").exists() => {
@@ -443,7 +453,18 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             service::call(root, command).await?
         }
         Action::Instances => json!({"instances":layout.list()?}),
-        Action::Cert { action } => command::certificate(&layout, profile, action).await?,
+        Action::Cert { action } => {
+            if let CertificateAction::Setup { host } = &action
+                && root.join("instance.json").try_exists()?
+            {
+                ensure!(
+                    managed_tls_name(&layout)?.as_deref() == Some(host),
+                    "use the configured hostname of the managed HTTPS listener"
+                );
+            }
+            command::certificate(&layout, profile, action, prompt.then_some(&terminal::SETUP))
+                .await?
+        }
         Action::Service { action } => command::service(&layout, action).await?,
         Action::Backup { action } => match action {
             BackupAction::Create { output } => backup_hub(&layout, &output).await?,
@@ -742,6 +763,11 @@ async fn initialize(
     prompt: bool,
 ) -> Result<Option<Value>> {
     let root = &layout.state;
+    if prompt && !input.yes && root.join("instance.json").try_exists()? {
+        let domain = managed_tls_name(layout)?;
+        return ftlnav_ops::setup::manage(layout, profile, domain.as_deref(), &terminal::SETUP)
+            .await;
+    }
     ensure!(
         !root.join("instance.json").try_exists()?,
         "this Hub is already initialized"
@@ -774,16 +800,7 @@ async fn initialize(
         }
     }
     let origin = input.origin.context("missing --origin")?;
-    let url = reqwest::Url::parse(&origin).context("invalid HTTPS origin")?;
-    ensure!(
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "provide an HTTPS origin without a path, credentials, query or fragment"
-    );
+    let url = crate::config::https_origin(&origin)?;
     let host = url
         .host_str()
         .context("origin must include a hostname")?
@@ -793,10 +810,14 @@ async fn initialize(
         .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8443)));
     ensure!(bind.port() != 0, "HTTPS listener port must be nonzero");
     TcpListener::bind(bind).context("Hub HTTPS listener unavailable")?;
+    ensure!(
+        input.tls_cert.is_some() == input.tls_key.is_some(),
+        "supply both the TLS certificate chain and private key"
+    );
     let managed = input.tls_cert.is_none() && input.tls_key.is_none();
-    if managed {
+    let guided = if managed {
         let current = Certificates::new(layout).managed_paths();
-        let guided = if prompt
+        if prompt
             && !yes
             && !current.certificate.is_file()
             && source
@@ -804,21 +825,39 @@ async fn initialize(
                 .method
                 .is_none()
         {
-            let Some(options) = command::ask_acme(host, terminal::input, terminal::confirm)? else {
+            let Some(options) = ftlnav_ops::setup::ask(layout, host, &terminal::SETUP).await?
+            else {
                 return Ok(None);
             };
             Some(options)
         } else {
             None
-        };
-        if !yes && terminal::confirm("Prepare TLS and initialize this Hub?")? != Some(true) {
+        }
+    } else {
+        None
+    };
+    if prompt && !yes {
+        terminal::summary(&json!({
+            "instance": layout.name, "state": root, "bind": bind, "origin": origin,
+            "certificate": guided.as_ref().map(|plan| plan.method()),
+            "install_service": install_service, "refresh_rules": refresh_rules,
+        }));
+        if terminal::confirm("Apply this configuration and initialize this Hub?")? != Some(true) {
             return Ok(None);
         }
-        if let Some(paths) = command::prepare_certificate(layout, profile, host, guided).await? {
-            input.tls_cert = Some(paths.certificate);
-            input.tls_key = Some(paths.key);
-            input.tls_ca = input.tls_ca.or(paths.trust_ca);
-        }
+    }
+    store::create_directory(root)?;
+    let lock = store::service_lock(root)?;
+    ensure!(
+        !root.join("instance.json").try_exists()?,
+        "this Hub was initialized while setup was open"
+    );
+    if managed
+        && let Some(paths) = command::prepare_certificate(layout, profile, host, guided).await?
+    {
+        input.tls_cert = Some(paths.certificate);
+        input.tls_key = Some(paths.key);
+        input.tls_ca = input.tls_ca.or(paths.trust_ca);
     }
     let mut config = Config::new(
         InitArgs {
@@ -838,13 +877,8 @@ async fn initialize(
     config.verify_identity().await?;
     let preview = json!({"hub_id":config.hub_id,"name":config.name,"bind":config.bind,"origin":config.origin,
         "lease_secs":config.lease_secs,"default_policy":config.default_policy});
-    if !yes && !managed {
-        terminal::summary(&preview);
-        if terminal::confirm("Write this Hub configuration?")? != Some(true) {
-            return Ok(None);
-        }
-    }
-    establish(layout, &config, None)?;
+    establish_locked(root, &config, None)?;
+    drop(lock);
     let rules = if refresh_rules {
         match crate::rules::refresh(root).await {
             Ok(rules) => json!({"status":"ready","version":rules}),
@@ -853,29 +887,47 @@ async fn initialize(
     } else {
         json!({"status":"pending","next":"rules refresh"})
     };
-    let service = if install_service {
-        Some(
-            command::service(
-                layout,
-                ServiceAction::Install {
-                    enable: true,
-                    start: true,
-                },
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
+    let service = command::finish_setup(layout, install_service).await;
+    if yes && install_service {
+        ensure!(
+            service.pointer("/service/active").and_then(Value::as_bool) == Some(true),
+            "configuration saved, but the user service failed: {}",
+            service["service"]
+        );
+    }
     Ok(Some(
-        json!({"initialized":true,"configuration":preview,"rules":rules,"managed_service":service}),
+        json!({"initialized":true,"configuration":preview,"rules":rules,
+               "managed_service":install_service.then(|| &service["service"]),
+               "renewal":service["renewal"],
+               "service_state":if service.pointer("/service/active").and_then(Value::as_bool) == Some(true) {
+                   "running"
+               } else {
+                   "configured"
+               },
+               "next":"Create an Outpost invitation with ftlnav-hub outpost invite create"}),
     ))
+}
+
+fn managed_tls_name(layout: &Layout) -> Result<Option<String>> {
+    let config: Config = store::load_private(&layout.state, "instance.json")?;
+    let managed = Certificates::new(layout).managed_paths();
+    if config.tls_cert == managed.certificate && config.tls_key == managed.key {
+        let origin = reqwest::Url::parse(&config.origin)?;
+        return Ok(origin
+            .host_str()
+            .map(|host| host.trim_matches(['[', ']']).to_owned()));
+    }
+    Ok(None)
 }
 
 fn establish(layout: &Layout, config: &Config, backup: Option<Backup>) -> Result<()> {
     let root = &layout.state;
     store::create_directory(root)?;
     let _lock = store::service_lock(root)?;
+    establish_locked(root, config, backup)
+}
+
+fn establish_locked(root: &Path, config: &Config, backup: Option<Backup>) -> Result<()> {
     ensure!(
         !root.join("instance.json").try_exists()?,
         "this Hub is already initialized"
