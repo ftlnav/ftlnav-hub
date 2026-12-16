@@ -44,6 +44,21 @@ pub struct Config {
     pub fallback_probe: Option<String>,
 }
 
+pub(crate) fn https_origin(value: &str) -> Result<Url> {
+    let origin = Url::parse(value).context("invalid HTTPS origin")?;
+    ensure!(
+        origin.scheme() == "https"
+            && origin.host().is_some()
+            && origin.username().is_empty()
+            && origin.password().is_none()
+            && origin.path() == "/"
+            && origin.query().is_none()
+            && origin.fragment().is_none(),
+        "use an HTTPS origin without a path, query, fragment or credentials"
+    );
+    Ok(origin)
+}
+
 impl Config {
     pub fn new(input: InitArgs, lease_secs: u64) -> Result<Self> {
         let name = input.name.trim().to_owned();
@@ -56,17 +71,7 @@ impl Config {
             (5..=ftlnav_spec::DEFAULT_LEASE_SECS).contains(&lease_secs),
             "invalid authorization lease"
         );
-        let origin = Url::parse(&input.origin).context("invalid HTTPS origin")?;
-        ensure!(
-            origin.scheme() == "https"
-                && origin.host().is_some()
-                && origin.username().is_empty()
-                && origin.password().is_none()
-                && origin.path() == "/"
-                && origin.query().is_none()
-                && origin.fragment().is_none(),
-            "use an HTTPS origin without a path, query, fragment or credentials"
-        );
+        let origin = https_origin(&input.origin)?;
         Ok(Self {
             hub_id: Uuid::new_v4(),
             name,

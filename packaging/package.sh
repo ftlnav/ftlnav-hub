@@ -54,6 +54,7 @@ install -d -m 0755 -- "$stage/$bundle"
 install -m 0755 -- "$target_directory/$target/release/$product" "$stage/$bundle/$product"
 install -m 0644 -- LICENSE README.md "packaging/$product@.service" "$stage/$bundle/"
 install -m 0644 -- docs/install.md "$stage/$bundle/INSTALL.md"
+install -m 0644 -- docs/install.zh-CN.md "$stage/$bundle/INSTALL.zh-CN.md"
 {
     printf 'source_commit=%s\n' "$source_commit"
     printf 'target=%s\n' "$target"

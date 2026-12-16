@@ -3,7 +3,6 @@ use std::{
     env,
     io::{self, IsTerminal},
     net::SocketAddr,
-    path::PathBuf,
 };
 
 use anyhow::Result;
@@ -118,6 +117,17 @@ pub(crate) fn input(label: &str, initial: &str, required: bool) -> Result<Option
     submitted(session(locale())?.input(label, initial, required))
 }
 
+fn read_secret(label: &str) -> Result<Option<String>> {
+    submitted(cliclack::password(label).mask(' ').interact().into())
+}
+
+pub(crate) const SETUP: ftlnav_ops::setup::Prompts = ftlnav_ops::setup::Prompts {
+    choose,
+    input,
+    secret: read_secret,
+    confirm,
+};
+
 pub(crate) fn summary(value: &serde_json::Value) {
     use serde_json::Value;
     match value {
@@ -184,40 +194,19 @@ pub(crate) fn wizard(input: &mut InitFlags) -> Result<bool> {
         }
     }
     if input.origin.is_none() {
-        let Some(value) = read("Public HTTPS origin", "对外 HTTPS 源地址", "", true)? else {
-            return Ok(false);
-        };
-        input.origin = Some(value);
-    }
-    if input.tls_cert.is_none() {
-        let Some(value) = read(
-            "Fullchain path (blank uses managed TLS)",
-            "完整证书链路径（留空使用受管证书）",
-            "",
-            false,
-        )?
-        else {
-            return Ok(false);
-        };
-        input.tls_cert = (!value.is_empty()).then(|| PathBuf::from(value));
-    }
-    if input.tls_cert.is_some() && input.tls_key.is_none() {
-        let Some(value) = read("TLS private key path", "TLS 私钥路径", "", true)? else {
-            return Ok(false);
-        };
-        input.tls_key = Some(PathBuf::from(value));
-    }
-    if input.tls_cert.is_some() && input.tls_ca.is_none() {
-        let Some(value) = read(
-            "Optional private CA bundle",
-            "私有 CA 证书链（选填）",
-            "",
-            false,
-        )?
-        else {
-            return Ok(false);
-        };
-        input.tls_ca = (!value.is_empty()).then(|| PathBuf::from(value));
+        loop {
+            let Some(value) = read("Public HTTPS origin", "对外 HTTPS 源地址", "", true)?
+            else {
+                return Ok(false);
+            };
+            match crate::config::https_origin(&value) {
+                Ok(_) => {
+                    input.origin = Some(value);
+                    break;
+                }
+                Err(error) => eprintln!("{error}"),
+            }
+        }
     }
     if input.default_policy.is_none() {
         use crate::policy::PolicyName;
