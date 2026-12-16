@@ -41,7 +41,7 @@ origin = "https://hub.example.test:28444"
 default_policy = "cn-whitelist-v1"
 ```
 
-A managed certificate can be imported or obtained with the same Lego-backed DNS-01 or HTTP-01 configuration as Outpost. Use a private DNS token file on the authorized zone, or an existing public HTTP-01 listener. For external PEM, let the original issuer handle renewal, then restart the selected instance after updating the files.
+A managed certificate can be imported or obtained with the same Lego-backed DNS-01 or HTTP-01 configuration as Outpost. Use a private DNS token file on the authorized zone, or an existing public HTTP-01 listener. Importing assigns renewal to the external issuer. Run `cert import` again after the issuer renews the certificate. An existing FTL Nav renewal timer skips the imported pair until you run `cert issue`.
 
 ```sh
 ftlnav-hub --instance home cert import --host hub.example.test \
