@@ -340,10 +340,7 @@ pub async fn run() -> Result<()> {
             ui::intro(ui::text("FTL Nav Hub"))?;
         }
         if cancellable {
-            tokio::select! {
-                result = execute(options) => result,
-                signal = tokio::signal::ctrl_c() => { signal?; Ok(None) }
-            }
+            ui::interruptible(execute(options)).await
         } else {
             execute(options).await
         }
