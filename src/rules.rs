@@ -104,6 +104,11 @@ pub async fn refresh(root: &Path) -> Result<RuleVersion> {
                 .is_none_or(|len| len <= MAX_COMPRESSED_BYTES as u64),
             "rule set exceeds size limit"
         );
+        let download = ftlnav_ops::progress::Progress::download(
+            &format!("Downloading rules: {}", pin.set.as_str()),
+            &format!("正在下载规则：{}", pin.set.as_str()),
+            response.content_length(),
+        );
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -111,11 +116,21 @@ pub async fn refresh(root: &Path) -> Result<RuleVersion> {
                 "rule set exceeds size limit"
             );
             bytes.extend_from_slice(&chunk);
+            download.advance(chunk.len() as u64);
         }
+        download.finish();
         files.push((pin.set, pin.sha256.to_owned(), bytes));
     }
     let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || verify_and_publish(&root, PINNED_SOURCE, files)).await?
+    let verify = ftlnav_ops::progress::Progress::stage(
+        "Verifying and publishing routing rules",
+        "校验并启用路由规则",
+    );
+    let result =
+        tokio::task::spawn_blocking(move || verify_and_publish(&root, PINNED_SOURCE, files))
+            .await??;
+    verify.finish();
+    Ok(result)
 }
 
 pub async fn import_pinned(root: &Path, folder: &Path) -> Result<RuleVersion> {

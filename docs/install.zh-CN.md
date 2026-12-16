@@ -15,6 +15,10 @@ install -D -m 0755 "$candidate/ftlnav-hub" "$HOME/.local/bin/ftlnav-hub"
 
 选择实例名、证书方式、本机监听地址和客户端使用的公网地址。默认端口使用回环监听，对外部署时应选择合适的绑定地址和端口准入范围。确认预览后才准备所选组件。重新运行 init 并选择已存在的实例，可以查看服务与证书状态和执行维护。
 
+首次交互运行时选择简体中文或英文。两款产品共用 `$XDG_CONFIG_HOME/ftlnav/preferences.toml` 中的语言偏好，通常位于 `~/.config/ftlnav/preferences.toml`。用 `ftlnav-hub language zh-CN` 修改已保存偏好，用 `--lang en-US` 覆盖单次运行。`FTLNAV_LANG` 也可覆盖偏好。慢速 SSH 可传 `--no-animation`，重定向输出或使用 `--json` 时采用静态输出。
+
+用 `ftlnav-hub --instance NAME config inspect` 只读查看配置和字段来源，添加 `--json` 获取机器可读结果。程序先读共享默认配置。指定 `--profile FILE` 时，它替换按实例名自动选择的配置文件。CLI 参数优先，向导允许在应用前编辑预填值。chezmoi 可选模块写入相同的配置文件，授权仍在向导中确认。
+
 - Cloudflare DNS-01 需要仅限对应区域的 Zone Read 和 DNS Edit Token。向导隐藏输入，检查区域和 DNS 读取权限，实际写入权限在获准挑战时验证。使用 cert rotate-credential 更新受保护凭据。确认其他实例不再使用旧 Token 后再吊销。
 - RFC2136 使用受保护的 DNSUPDATE_NAMESERVER、DNSUPDATE_TSIG_KEY 和 DNSUPDATE_TSIG_SECRET 文件。默认使用 HMAC-SHA256，支持 SHA384 和 SHA512。适配器只添加和清除本次挑战的 TXT 值。挑战名称应直接指向授权区域，避免使用 CNAME。
 - HTTP-01 需要域名指向本机，且公网 TCP 80 已准入。受限网络可改用 DNS-01。也可以导入外部签发的完整 PEM 证书链和匹配私钥。

@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use ftlnav_ops::{
-    certificate::{Certificates, Options as CertificateOptions},
+    certificate::Certificates,
     command::{self, BackupAction, CertificateAction, ServiceAction, Update},
     instance::{Layout, Product},
     invitation::Invitation,
@@ -40,6 +40,14 @@ struct Options {
     profile: Option<PathBuf>,
     #[arg(long, global = true)]
     json: bool,
+    #[arg(
+        long,
+        global = true,
+        help = "Select en-US or zh-CN for this invocation"
+    )]
+    lang: Option<String>,
+    #[arg(long, global = true, help = "Disable terminal animation")]
+    no_animation: bool,
     #[command(subcommand)]
     action: Option<Action>,
 }
@@ -81,6 +89,13 @@ enum Action {
     Serve,
     /// Discover installed named and legacy instances.
     Instances,
+    /// Inspect profile values and sources without applying them.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// View or set the terminal language.
+    Language { lang: Option<String> },
     /// Manage HTTPS certificates.
     Cert {
         #[command(subcommand)]
@@ -102,6 +117,15 @@ enum Action {
     Uninstall {
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Inspect profile values and sources without applying them.
+    Inspect {
+        #[command(flatten)]
+        inputs: InitFlags,
     },
 }
 
@@ -296,10 +320,35 @@ enum RulesAction {
 }
 
 pub async fn run() -> Result<()> {
-    let options = Options::parse();
+    use ftlnav_ops::terminal as ui;
+    let options: Options = ui::parse_cli();
     let structured = options.json;
     let interactive = !structured && terminal::interactive();
-    let result = execute(options).await;
+    let ask = interactive
+        && !matches!(
+            &options.action,
+            Some(Action::Config { .. } | Action::Language { .. } | Action::Serve)
+        )
+        && !matches!(&options.action, Some(Action::Init(flags)) if flags.yes);
+    let cancellable = interactive && !matches!(&options.action, Some(Action::Serve));
+    ftlnav_ops::progress::configure(structured, interactive, options.no_animation);
+    let result = async {
+        if !ui::initialize(options.lang.as_deref(), ask)? {
+            return Ok(None);
+        }
+        if interactive {
+            ui::intro(ui::text("FTL Nav Hub"))?;
+        }
+        if cancellable {
+            tokio::select! {
+                result = execute(options) => result,
+                signal = tokio::signal::ctrl_c() => { signal?; Ok(None) }
+            }
+        } else {
+            execute(options).await
+        }
+    }
+    .await;
     if structured {
         match result {
             Ok(Some(value)) => println!("{}", serde_json::to_string(&value)?),
@@ -309,14 +358,16 @@ pub async fn run() -> Result<()> {
                 std::process::exit(1);
             }
         }
+    } else if interactive {
+        ui::human_result(result)?;
     } else if let Some(value) = result? {
-        if interactive {
-            terminal::summary(&value);
-        } else {
-            println!("{}", serde_json::to_string_pretty(&value)?);
-        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(())
+}
+
+fn init_defaults() -> Value {
+    json!({"bind":"127.0.0.1:8443","default_policy":"default-proxy"})
 }
 
 async fn execute(options: Options) -> Result<Option<Value>> {
@@ -337,6 +388,9 @@ async fn execute(options: Options) -> Result<Option<Value>> {
         },
         None => Action::Status,
     };
+    if let Action::Language { lang } = &action {
+        return ftlnav_ops::terminal::change_language(lang.as_deref(), prompt);
+    }
     let instance = if matches!(&action, Action::Init(flags) if !flags.yes)
         && prompt
         && options.instance.is_none()
@@ -352,6 +406,12 @@ async fn execute(options: Options) -> Result<Option<Value>> {
     let layout = Layout::resolve(Product::Hub, instance.as_deref(), options.data_dir)?;
     let root = &layout.state;
     let value = match action {
+        Action::Config {
+            action: ConfigAction::Inspect { inputs },
+        } => layout
+            .profiles(profile)?
+            .inspect(&inputs, &init_defaults())?,
+        Action::Language { .. } => unreachable!("handled before resolving the instance"),
         Action::Init(flags) => return initialize(&layout, profile, flags, prompt).await,
         Action::Status if !root.join("admin.sock").exists() => {
             if root.join("instance.json").exists() {
@@ -780,9 +840,14 @@ async fn initialize(
         "noninteractive initialization requires --yes"
     );
     let source = layout.profiles(profile)?;
+    let preview = if prompt && !yes {
+        Some(source.inspect(&input, &init_defaults())?)
+    } else {
+        None
+    };
     let mut input = source.init(input)?;
-    if prompt && !yes {
-        if !terminal::wizard(&mut input)? {
+    if let Some(preview) = preview.as_ref() {
+        if !terminal::wizard(&mut input, preview)? {
             return Ok(None);
         }
         if !install_service {
@@ -799,7 +864,7 @@ async fn initialize(
             refresh_rules = value;
         }
     }
-    let origin = input.origin.context("missing --origin")?;
+    let origin = input.origin.clone().context("missing --origin")?;
     let url = crate::config::https_origin(&origin)?;
     let host = url
         .host_str()
@@ -809,7 +874,10 @@ async fn initialize(
         .bind
         .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8443)));
     ensure!(bind.port() != 0, "HTTPS listener port must be nonzero");
+    let preflight =
+        ftlnav_ops::progress::Progress::stage("Checking the HTTPS listener", "检查 HTTPS 监听地址");
     TcpListener::bind(bind).context("Hub HTTPS listener unavailable")?;
+    preflight.finish();
     ensure!(
         input.tls_cert.is_some() == input.tls_key.is_some(),
         "supply both the TLS certificate chain and private key"
@@ -817,15 +885,9 @@ async fn initialize(
     let managed = input.tls_cert.is_none() && input.tls_key.is_none();
     let guided = if managed {
         let current = Certificates::new(layout).managed_paths();
-        if prompt
-            && !yes
-            && !current.certificate.is_file()
-            && source
-                .section::<CertificateOptions>("cert")?
-                .method
-                .is_none()
-        {
-            let Some(options) = ftlnav_ops::setup::ask(layout, host, &terminal::SETUP).await?
+        if prompt && !yes && !current.certificate.is_file() {
+            let Some(options) =
+                ftlnav_ops::setup::ask(layout, profile, host, &terminal::SETUP).await?
             else {
                 return Ok(None);
             };
@@ -837,9 +899,13 @@ async fn initialize(
         None
     };
     if prompt && !yes {
+        if let Some(preview) = preview {
+            terminal::summary(&source.review(preview, &input)?);
+        }
         terminal::summary(&json!({
             "instance": layout.name, "state": root, "bind": bind, "origin": origin,
             "certificate": guided.as_ref().map(|plan| plan.method()),
+            "certificate_credential": guided.as_ref().and_then(|plan| plan.credential()),
             "install_service": install_service, "refresh_rules": refresh_rules,
         }));
         if terminal::confirm("Apply this configuration and initialize this Hub?")? != Some(true) {
