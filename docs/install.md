@@ -29,6 +29,10 @@ The archive name and BUILD-INFO record the checked-out source commit. Use the ac
 
 ## Guided setup
 
+On the first interactive run, choose English or Simplified Chinese. Both products share the language preference in `$XDG_CONFIG_HOME/ftlnav/preferences.toml` (normally `~/.config/ftlnav/preferences.toml`). Run `ftlnav-hub language zh-CN` to change it, or use `--lang en-US` for one invocation. `FTLNAV_LANG` also overrides the saved preference. For a slow SSH connection, add `--no-animation`; when output is redirected or `--json` is used, the CLI uses static output.
+
+To review configuration without provisioning, run `ftlnav-hub --instance NAME config inspect` or add `--json` for machine-readable sources. Shared defaults are loaded first. When supplied, `--profile FILE` replaces the automatically selected instance profile. CLI values take precedence, and the interactive wizard allows edits before applying. A chezmoi-managed profile uses the same optional files and requires the same authorization prompts.
+
 From an interactive terminal, run ftlnav-hub init after installing the verified archive. Choose a named instance, enter its local listener and public address, and review the plan before provisioning. Run init again with the same name for service and certificate operations.
 
 For Cloudflare DNS-01, enter a token with Zone Read and DNS Edit scoped to the corresponding zone. The wizard hides the input, verifies read access, and stores the token with private permissions. DNS Edit is exercised during the authorized challenge. Native cert rotate-credential updates a saved token. Revoke the previous token after its other consumers have moved.
