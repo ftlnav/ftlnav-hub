@@ -9,7 +9,7 @@ import sys
 import tomllib
 
 stage = Path(sys.argv[1])
-cache = Path(os.environ["CARGO_HOME"])
+cache = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
 license_dir = stage / "third-party-licenses"
 license_dir.mkdir(mode=0o755, exist_ok=True)
 packages = {}
