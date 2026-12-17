@@ -42,6 +42,59 @@ pub(crate) use ftlnav_ops::terminal::choose;
 use ftlnav_ops::terminal::{Field, locale, preview_field, read, session, submitted, translate};
 pub(crate) use ftlnav_ops::terminal::{confirm, input, interactive, summary};
 
+// Only the interactive presentation owns these strings. Keep the wire result and
+// redirected output numeric, including the legacy unlimited sentinel.
+pub(crate) fn subscription_dates(
+    result: &mut serde_json::Value,
+    now: i64,
+    locale: ftlnav_ops::terminal::Locale,
+) {
+    use serde_json::Value;
+    let rows = match result {
+        Value::Array(rows) => rows.as_mut_slice(),
+        one => std::slice::from_mut(one),
+    };
+    for row in rows {
+        let Some(expiry) = row.get("expires_at").and_then(Value::as_i64) else {
+            continue;
+        };
+        let zh = locale == ftlnav_ops::terminal::Locale::ZhCn;
+        let text = if expiry == i64::MAX {
+            translate(locale, "Never expires", "无期限").to_owned()
+        } else {
+            let date = match time::OffsetDateTime::from_unix_timestamp(expiry) {
+                Ok(t) => format!(
+                    "{} {:02}:{:02}:{:02} UTC",
+                    t.date(),
+                    t.hour(),
+                    t.minute(),
+                    t.second()
+                ),
+                Err(_) => format!("Unix {expiry}"),
+            };
+            // Deadline and lifecycle are independent. A past deadline cannot
+            // tell us why the authority recorded a revocation.
+            if now >= expiry {
+                format!("{date} ({})", translate(locale, "Expired", "已过期"))
+            } else {
+                let seconds = expiry.abs_diff(now);
+                let (days, hours, minutes, secs) = (
+                    seconds / 86400,
+                    seconds / 3600 % 24,
+                    seconds / 60 % 60,
+                    seconds % 60,
+                );
+                if zh {
+                    format!("{date} (剩余 {days} 天 {hours:02}:{minutes:02}:{secs:02})")
+                } else {
+                    format!("{date} ({days}d {hours:02}:{minutes:02}:{secs:02} remaining)")
+                }
+            }
+        };
+        row["expires_at"] = Value::from(text);
+    }
+}
+
 pub(crate) const SETUP: ftlnav_ops::setup::Prompts = ftlnav_ops::setup::Prompts {
     choose,
     input,
@@ -129,4 +182,40 @@ pub(crate) fn wizard(input: &mut InitFlags, sources: &serde_json::Value) -> Resu
         input.default_policy = Some(value);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subscription_dates;
+    use ftlnav_ops::terminal::Locale;
+    use serde_json::json;
+
+    #[test]
+    fn localized_expiry_does_not_rewrite_leases_or_revocation() {
+        for (locale, never, elapsed, left) in [
+            (Locale::EnUs, "Never expires", "Expired", "remaining"),
+            (Locale::ZhCn, "无期限", "已过期", "剩余"),
+        ] {
+            let mut rows = json!([
+                {"phase":"active","expires_at":i64::MAX,"bindings":[{"lease_until":123}]},
+                {"phase":"suspended","expires_at":86401},
+                {"phase":"active","expires_at":86400},
+                {"phase":"revoked","expires_at":86399}
+            ]);
+            subscription_dates(&mut rows, 86400, locale);
+            assert_eq!(rows[0]["expires_at"], never);
+            assert_eq!(rows[0]["bindings"][0]["lease_until"], 123);
+            assert_eq!(rows[1]["phase"], "suspended");
+            let future = rows[1]["expires_at"].as_str().unwrap();
+            assert!(future.contains("1970-01-02 00:00:01 UTC") && future.contains(left));
+            assert_eq!(rows[2]["phase"], "active");
+            assert_eq!(rows[3]["phase"], "revoked");
+            for i in [2, 3] {
+                assert!(rows[i]["expires_at"].as_str().unwrap().contains(elapsed));
+            }
+            let mut single = json!({"phase":"suspended","expires_at":i64::MAX});
+            subscription_dates(&mut single, 0, locale);
+            assert_eq!(single["expires_at"], never);
+        }
+    }
 }

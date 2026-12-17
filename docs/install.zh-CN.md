@@ -1,17 +1,18 @@
 # Linux 安装与原生初始化
 
-下载 Linux x86_64 候选归档和对应 SHA-256。将示例归档名替换为下载的实际文件，先校验，再用普通用户解包和安装。
+## 已核验归档安装与回退
 
-~~~sh
-archive='ftlnav-hub-linux-x86_64-COMMIT.tar.gz'
-sha256sum --check --strict "$archive.sha256"
-mkdir -m 0700 extracted
-tar -xzf "$archive" -C extracted
-candidate="extracted/$(basename "$archive" .tar.gz)"
-cat "$candidate/BUILD-INFO.txt"
-install -D -m 0755 "$candidate/ftlnav-hub" "$HOME/.local/bin/ftlnav-hub"
-"$HOME/.local/bin/ftlnav-hub" init
-~~~
+从干净源码提交打包需要 Rust 1.100.1 x86_64 GNU/Linux、C 编译器、GNU 链接器、GNU tar、gzip 和 Python 3.11 或更新版本。运行 `bash packaging/package.sh OUTPUT_DIRECTORY`。包内 BUILD-INFO 记录源码、依赖锁摘要、工具链和 CI run/attempt。
+
+公开下载渠道尚未开放。先从受信渠道取得精确归档、完整 SHA-256 和字节数。归档内提供 `install.py`，公共源码的 `packaging/install.py` 也可使用。需要 Python 3、GNU/Linux x86_64 和普通用户账户。安装器检查结构、摘要、大小、BUILD-INFO、程序版本及许可。已有二进制须显式传入 `--replace`，上一版保留在 `~/.local/bin/.ftlnav-hub.previous`。安装器不初始化实例、不启动服务。
+
+```sh
+python3 packaging/install.py --version 0.1.0-rc.6 \
+  --archive /path/to/ftlnav-hub-linux-x86_64-COMMIT.tar.gz \
+  --sha256 完整64位摘要 --bytes 归档字节数
+```
+
+隔离测试可用 `--feed-file /path/to/feed.json` 提供本地清单及绝对归档路径。公开发行后才可使用实际 HTTPS feed。当前门户没有可用的公开归档。`update --rollback` 只退回二进制，保留最新授权及撤销记录。受保护的配置备份和 `backup restore` 会生成新实例身份，必须重新配对。旧数据库可能包含已撤销授权，不可覆盖现行状态。完整灾难恢复需独立验证。回退后分别用有效及已撤销凭据发起新连接核查。
 
 选择实例名、证书方式、本机监听地址和客户端使用的公网地址。默认端口使用回环监听，对外部署时应选择合适的绑定地址和端口准入范围。确认预览后才准备所选组件。重新运行 init 并选择已存在的实例，可以查看服务与证书状态和执行维护。
 
@@ -28,4 +29,16 @@ install -D -m 0755 "$candidate/ftlnav-hub" "$HOME/.local/bin/ftlnav-hub"
 
 Hub 可以先运行 HTTPS，再生成受保护的 Outpost 邀请。双方核对配对码并批准后，创建用户、设备和有明确作用域的订阅。将受保护文件中的订阅 URL 导入带兼容 Mihomo 核心的 FLClash。
 
+### 实例目录与升级
+
+状态默认写到 `~/.local/state/ftlnav-hub/<instance>`。未指定名称时使用 `default`。共享设置为 `~/.config/ftlnav/setup.toml`，命名配置为 `~/.config/ftlnav/profiles/<instance>.toml`，缓存位于 `~/.cache/ftlnav/`。可用绝对路径设置 `XDG_STATE_HOME`、`XDG_CONFIG_HOME` 和 `XDG_CACHE_HOME`。相对值会回落到默认目录。请让用户服务与终端使用相同环境。
+
+先运行 `ftlnav-hub instances --json` 核对目录。旧默认实例可能直接位于状态根目录的 `ftlnav-hub/`，旧具名实例可能在 `~/.local/share/ftlnav-hub/<instance>`。若多处都有同名实例，程序拒绝自动选择。核实身份后，显式传入 `--instance NAME --data-dir /absolute/path`。不要合并、搬迁或重新初始化旧目录。RFC2136 清理中断时，请保留待清理记录，用原服务器和挑战名称重试，勿删除整个 TXT 记录集。
+
 Profile 和 Dotfiles 是可选项。CLI 参数优先，默认配置和状态使用 XDG 路径并区分产品和实例。升级前保留经过校验的旧归档及配置备份。受管二进制可用 update --rollback 回退，回退前检查状态格式。无法确认状态新旧时，用新实例重新配对。命令和手动配置示例见[完整安装指南](install.md)。
+
+## 本机管理 v1 与订阅期限
+
+可选 Console 以同一系统用户身份连接 Hub 的本机 `admin.sock`，使用 `operation=local_snapshot`、`version=1`、`product=hub`、从 `status --json` 读出的 Hub ID，以及受限的分页参数读取用户、设备、订阅、策略、配对和 Grant 状态。公网 HTTPS 没有管理接口。Console 不接收订阅 URL、Token、私钥或任意管理员命令。已有 CLI 的 JSON 字段和类型保持兼容。
+
+无期限订阅在人类交互列表显示“无期限”或 “Never expires”。旧 JSON 的 `expires_at` 保持整数 `9223372036854775807`，本机管理 v1 则给出 `expires_at: null`。有限期使用 UTC 时间，例如 `2030-01-02T03:04:05Z`，状态与 `expired` 标记分开。暂停、撤销和到期有不同语义。底层代理授权租期单独计算和续期，无期限订阅不等于无限代理租期。

@@ -6,7 +6,9 @@ Hub is the Rust and SQLite service for users, logical devices, scoped subscripti
 
 ## Quick start
 
-Install the verified Linux x86_64 candidate and run `ftlnav-hub init`. Set an HTTPS origin, certificate and default routing policy. Hub can serve HTTPS before pairing any Outpost. Use a protected invitation file to pair an Outpost, then create a logical device and its subscription.
+Public downloads are not open. Build the Linux x86_64 archive from source or obtain an authenticated copy and its digest. Follow the [installation guide](docs/install.md), then run `ftlnav-hub init`. Set an HTTPS origin, certificate and default routing policy. Hub can serve HTTPS before pairing any Outpost. Use a protected invitation file to pair an Outpost, then create a logical device and its subscription.
+
+Run `ftlnav-hub sub list` in a terminal to inspect deadlines separately from account status and authorization leases. Existing scripts can continue using `--json`. The optional Console reads a restricted [Local Admin v1 snapshot](https://github.com/ftlnav/ftlnav-spec/blob/main/api/local-admin-v1.md) through the owner’s Unix socket. Keep that socket private.
 
 ## Design
 

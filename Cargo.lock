@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-hub"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -532,6 +532,7 @@ dependencies = [
  "sha2",
  "subtle",
  "terminal-ui-cliclack",
+ "time",
  "tokio",
  "tokio-rustls",
  "uuid",
@@ -541,7 +542,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=dd95e0c35bb9aa96804e12a86d18e6395b23d085#dd95e0c35bb9aa96804e12a86d18e6395b23d085"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=926a823b85b09c0e6ced40a102f7981229d22b6a#926a823b85b09c0e6ced40a102f7981229d22b6a"
 dependencies = [
  "anyhow",
  "axum",
@@ -561,6 +562,7 @@ dependencies = [
  "tar",
  "tempfile",
  "terminal-ui-cliclack",
+ "time",
  "tokio",
  "toml",
  "zip",

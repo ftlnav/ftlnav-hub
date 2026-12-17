@@ -1,6 +1,6 @@
 [package]
 name = "ftlnav-hub"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
@@ -10,7 +10,7 @@ anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
-ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "dd95e0c35bb9aa96804e12a86d18e6395b23d085" }
+ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "926a823b85b09c0e6ced40a102f7981229d22b6a" }
 ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "629accd35ab25931418da210043e5d99752ac502" }
 getrandom = "0.3"
 hex = "0.4"
@@ -26,6 +26,7 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 subtle = "2"
 terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract", rev = "4cfb98f9048e9e9d3bb926370074c7a6d8a179df" }
+time = "0.3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "1", features = ["serde", "v4"] }

@@ -12,7 +12,9 @@ Hub 使用 Rust 与 SQLite 管理用户、逻辑设备、按范围授权的订�
 
 ## 快速开始
 
-校验并安装 Linux x86_64 候选归档，再运行 `ftlnav-hub init`，填写 HTTPS 源地址、证书和默认路由策略。Hub 可以先独立启动，之后使用私有邀请文件配对 Outpost，再创建设备与订阅。
+公开下载尚未开放。请从源码构建 Linux x86_64 归档，或从受信渠道获取归档及摘要。按[安装指南](docs/install.zh-CN.md)核验安装后，运行 `ftlnav-hub init`，填写 HTTPS 源地址、证书和默认路由策略。Hub 可以先独立启动，之后使用私有邀请文件配对 Outpost，再创建设备与订阅。
+
+在终端运行 `ftlnav-hub sub list`，分别查看订阅截止时间、订阅阶段和底层授权租期。已有脚本仍可使用 `--json`。可选的 Console 通过当前账户的 Unix 套接字读取 [Local Admin v1 只读快照](https://github.com/ftlnav/ftlnav-spec/blob/main/api/local-admin-v1.md)。请勿对外开放该套接字。
 
 ## 许可证
 

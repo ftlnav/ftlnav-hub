@@ -52,7 +52,8 @@ stage=$(mktemp -d -- "$output_directory/.ftlnav-package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 install -d -m 0755 -- "$stage/$bundle"
 install -m 0755 -- "$target_directory/$target/release/$product" "$stage/$bundle/$product"
-install -m 0644 -- LICENSE README.md "packaging/$product@.service" "$stage/$bundle/"
+install -m 0644 -- LICENSE README.md THIRD-PARTY.md "packaging/$product@.service" "$stage/$bundle/"
+install -m 0755 -- packaging/install.py "$stage/$bundle/install.py"
 install -m 0644 -- docs/install.md "$stage/$bundle/INSTALL.md"
 install -m 0644 -- docs/install.zh-CN.md "$stage/$bundle/INSTALL.zh-CN.md"
 {
@@ -60,8 +61,17 @@ install -m 0644 -- docs/install.zh-CN.md "$stage/$bundle/INSTALL.zh-CN.md"
     printf 'target=%s\n' "$target"
     printf 'toolchain=%s\n' "$toolchain"
     "$stage/$bundle/$product" --version
+    printf 'cargo_lock_sha256=%s\n' "$(sha256sum Cargo.lock | cut -d' ' -f1)"
+    printf 'rustc=%s\n' "$(rustc +"$toolchain" --version)"
+    printf 'cargo=%s\n' "$(cargo +"$toolchain" --version)"
+    printf 'ci_run=%s\n' "${GITHUB_RUN_ID:-local}"
+    printf 'ci_attempt=%s\n' "${GITHUB_RUN_ATTEMPT:-local}"
+    sed -n -E 's/^((ftlnav-ops|ftlnav-spec|terminal-ui-cliclack) = .*rev = "[0-9a-f]{40}".*)$/dependency=\1/p' Cargo.toml
 } > "$stage/$bundle/BUILD-INFO.txt"
 chmod 0644 -- "$stage/$bundle/BUILD-INFO.txt"
+cargo +"$toolchain" tree --locked --offline --target "$target" --edges normal,build --prefix none --format "{p}|{l}|{r}" | \
+    python3 packaging/notices.py "$stage/$bundle" > "$stage/$bundle/THIRD-PARTY-NOTICES.json"
+chmod 0644 -- "$stage/$bundle/THIRD-PARTY-NOTICES.json"
 
 (
     cd -- "$stage"
