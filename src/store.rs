@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -13,6 +13,11 @@ pub fn check_directory(root: &Path) -> Result<()> {
     ensure!(
         metadata.is_dir() && !metadata.file_type().is_symlink(),
         "expected a real data directory"
+    );
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() },
+        "data directory must belong to this account"
     );
     ensure!(
         metadata.permissions().mode() & 0o077 == 0,

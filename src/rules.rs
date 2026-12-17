@@ -19,8 +19,9 @@ const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MANIFEST_BYTES: usize = 8192;
 const SOURCE_URL: &str = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat";
 const SOURCE_COMMIT: &str = "7f884e9a477d37cc3b913c72d71ad0e29da674d7";
-const PINNED_SOURCE: &str = "MetaCubeX/meta-rules-dat@7f884e9a477d37cc3b913c72d71ad0e29da674d7";
-const OPERATOR_SOURCE: &str = "operator-verified";
+pub(crate) const PINNED_SOURCE: &str =
+    "MetaCubeX/meta-rules-dat@7f884e9a477d37cc3b913c72d71ad0e29da674d7";
+pub(crate) const OPERATOR_SOURCE: &str = "operator-verified";
 
 struct Pin {
     set: RuleSet,

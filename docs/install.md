@@ -2,30 +2,29 @@
 
 FTL Nav Hub targets GNU/Linux x86_64. It serves Hub HTTPS and maintains its own users, logical devices, policies and federation state. Use an unprivileged service account and a separate private state directory for each instance. Keep the operating system's CA certificates and OpenSSL CLI available for TLS verification. Hub can start before any Outpost is paired.
 
-## Verify and install
+## Verified archive installer
 
-Download the candidate archive and matching `.sha256` file from the same release or trusted build artifacts. Start in the download directory and substitute the actual filename.
-
-```sh
-archive='ftlnav-hub-linux-x86_64-REPLACE_WITH_COMMIT.tar.gz'
-sha256sum --check --strict "$archive.sha256"
-mkdir -m 0700 hub-extract
-tar -xzf "$archive" -C hub-extract
-candidate="hub-extract/${archive%.tar.gz}"
-cat "$candidate/BUILD-INFO.txt"
-"$candidate/ftlnav-hub" --version
-install -D -m 0755 "$candidate/ftlnav-hub" "$HOME/.local/bin/ftlnav-hub"
-```
-
-Use `"$HOME/.local/bin/ftlnav-hub"` if `ftlnav-hub` is outside your `PATH`. Keep the previous archive and checksum if you are replacing an existing candidate.
-
-To build a source archive, use a clean Git checkout, Rust 1.100.1 with the GNU/Linux x86_64 host toolchain, a C compiler and GNU linker, GNU tar, and gzip.
+The public download channel is not open. Obtain the exact archive, full SHA-256 and byte count from a trusted handoff. The package contains `install.py`. Python 3, GNU/Linux x86_64 and an unprivileged account are required. The installer verifies the archive structure, digest, size, BUILD-INFO, executable version and license. An existing binary requires `--replace`, which retains the previous executable in `~/.local/bin/.ftlnav-hub.previous`. It does not initialize an instance or start a service.
 
 ```sh
-bash packaging/package.sh ../hub-artifacts
+python3 packaging/install.py --version 0.1.0-rc.6 \
+  --archive /path/to/ftlnav-hub-linux-x86_64-COMMIT.tar.gz \
+  --sha256 FULL_64_HEX_DIGEST --bytes ARCHIVE_SIZE
 ```
 
-The archive name and BUILD-INFO record the checked-out source commit. Use the accompanying SHA-256 to verify the artifact's bytes. The archive normalizes file timestamps and ownership. Byte-for-byte rebuilds also depend on the host linker and native build inputs.
+The local test feed uses `--feed-file /path/to/feed.json` with an absolute `archive_path` and exact product, version, target, digest and size. An HTTPS feed is usable only after a reviewed feed is actually published. The public site currently serves no feed or archive. SHA-256 and a same-host feed alone do not establish publisher identity.
+
+To build from a clean source commit, install Rust 1.100.1 for x86_64 GNU/Linux, a C compiler, GNU linker, GNU tar, gzip and Python 3.11 or newer. Run `bash packaging/package.sh OUTPUT_DIRECTORY`. BUILD-INFO records the exact source, lockfile digest, pinned Git dependencies, toolchain and CI run/attempt. The package contains third-party license texts and inventory.
+
+## Backup and rollback boundaries
+
+`update --rollback` restores the previous executable while preserving current instance state and recent authorization revocations. Check the version, identity, certificate and Grant state. Verify valid and revoked credentials with new connections. A protected configuration backup and `backup restore` create a new instance identity and require fresh pairing. An old database snapshot may restore revoked access and must not overwrite current authorization state. Full disaster recovery requires separate qualification.
+
+## Local Admin v1 and subscription dates
+
+The optional Console reads this Hub through its local `admin.sock` as the same operating-system user. The versioned request uses `operation: local_snapshot`, `version: 1`, `product: hub`, the Hub ID read from `status --json`, and bounded `offset` and `limit` fields. It returns instance health, users, devices, subscription status, policy, pair and Grant summaries, and observations. The socket is local and has no public HTTPS management route. The Console has no subscription URL, token, private key or general admin command channel. Existing CLI and machine JSON responses retain their fields and types.
+
+For a subscription with no deadline, the interactive list displays “Never expires” or “无期限”. The legacy JSON `expires_at` remains the integer `9223372036854775807`. Local Admin v1 reports `expires_at: null`. A finite v1 deadline uses a UTC timestamp, for example `2030-01-02T03:04:05Z`, with a separate phase and `expired` flag. A suspended or revoked subscription remains distinguishable from a deadline that has passed. A proxy authorization lease has its own shorter deadline and must still be renewed. A subscription with no deadline does not grant an unlimited proxy lease.
 
 ## Guided setup
 
@@ -42,6 +41,12 @@ For Cloudflare DNS-01, enter a token with Zone Read and DNS Edit scoped to the c
 For RFC2136 use the DNSUPDATE_NAMESERVER, DNSUPDATE_TSIG_KEY and DNSUPDATE_TSIG_SECRET private file bindings. DNSUPDATE_TSIG_ALGORITHM defaults to hmac-sha256. DNSUPDATE_ZONES can name the authorized zones. The adapter inserts and removes only the challenge TXT value. Use a direct update name without a CNAME. HTTP-01 needs a domain pointed at this server and authorized public inbound TCP port 80. DNS-01 works when port 80 is unavailable. Import external PEM when another system manages certificates or when using a manual DNS challenge. Re-import after external renewal.
 
 Read the displayed CA subscriber agreement before confirming ACME. Staging certificates are stored separately from active certificates. Approving a named systemd user service also schedules managed renewal checks when the service starts. Unattended boot depends on the host's user manager and linger settings.
+
+### Resolve the instance before upgrading
+
+Run `ftlnav-hub instances --json` first. An unnamed instance uses `default`. The legacy default may have its identity directly under `$XDG_STATE_HOME/ftlnav-hub/`. Older named instances may use `~/.local/share/ftlnav-hub/<instance>`. If multiple locations contain the same instance, automatic selection fails. Check the identity and specify `--instance NAME --data-dir /absolute/path`. No state moves or merges automatically. Never initialize over an old identity.
+
+Use absolute `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` or leave them unset. Relative values fall back to `~/.local/state`, `~/.config` and `~/.cache` respectively. The shared cache is under `ftlnav/` in the cache root. Keep the user manager and shell environments consistent. Shell examples assume unset or absolute XDG values. After interrupted RFC2136 cleanup keep the pending record and retry with the original server and challenge name.
 
 ## Initialize and serve
 
@@ -73,20 +78,20 @@ Use a certificate valid for the hostname in the advertised HTTPS origin. Provide
 The example binds to loopback. Substitute your own reachable origin and listening address, or arrange forwarding through a trusted HTTPS reverse proxy. Ensure the reverse proxy protects subscription capabilities and machine credentials by omitting request paths with tokens and authorization headers from logs.
 
 ```sh
-state="$HOME/.local/share/ftlnav-hub/home"
-ftlnav-hub --data-dir "$state" init --name Home \
+state="${XDG_STATE_HOME:-$HOME/.local/state}/ftlnav-hub/home"
+ftlnav-hub --instance home --data-dir "$state" init --name Home \
   --bind 127.0.0.1:8443 --origin https://hub.example.test:8443 \
   --tls-cert "$HOME/pki/hub-fullchain.pem" \
   --tls-key "$HOME/pki/hub-key.pem" \
   --yes
-ftlnav-hub --data-dir "$state" serve
+ftlnav-hub --instance home --data-dir "$state" serve
 ```
 
 Run local management from a second terminal under the same operating-system user.
 
 ```sh
-state="$HOME/.local/share/ftlnav-hub/home"
-ftlnav-hub --data-dir "$state" status --json
+state="${XDG_STATE_HOME:-$HOME/.local/state}/ftlnav-hub/home"
+ftlnav-hub --instance home --data-dir "$state" status --json
 ```
 
 ## Pair an Outpost and create a subscription
@@ -95,22 +100,22 @@ Create a restricted invitation file and pass it to the Outpost operator through 
 
 ```sh
 umask 077
-state="$HOME/.local/share/ftlnav-hub/home"
-ftlnav-hub --data-dir "$state" outpost invite create --output "$state/outpost-invitation"
-ftlnav-hub --data-dir "$state" outpost list
-ftlnav-hub --data-dir "$state" outpost approve "$pair_id" --code "$comparison_code"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/ftlnav-hub/home"
+ftlnav-hub --instance home --data-dir "$state" outpost invite create --output "$state/outpost-invitation"
+ftlnav-hub --instance home --data-dir "$state" outpost list
+ftlnav-hub --instance home --data-dir "$state" outpost approve "$pair_id" --code "$comparison_code"
 ```
 
 Use the IDs returned by the user and device commands. The requested scope must match an active pair and endpoints granted by that Outpost. Before using a rule-set policy, obtain and validate the applicable rule data. The archive does not contain third-party rule datasets.
 
 ```sh
-ftlnav-hub --data-dir "$state" rules refresh
-ftlnav-hub --data-dir "$state" user add Example
-ftlnav-hub --data-dir "$state" user device add "$user_id" Laptop
-ftlnav-hub --data-dir "$state" sub create "$device_id" \
+ftlnav-hub --instance home --data-dir "$state" rules refresh
+ftlnav-hub --instance home --data-dir "$state" user add Example
+ftlnav-hub --instance home --data-dir "$state" user device add "$user_id" Laptop
+ftlnav-hub --instance home --data-dir "$state" sub create "$device_id" \
   --scope "$pair_id/$endpoint_id" --policy cn-whitelist-v1 \
   --output "$state/laptop-subscription"
-ftlnav-hub --data-dir "$state" sub list --json
+ftlnav-hub --instance home --data-dir "$state" sub list --json
 ```
 
 For an offline import, use `rules import DIR` with the expected validated files and their manifest. Confirm the subscription has applied credentials before testing in an isolated FLClash or Mihomo profile. Import the URL from the restricted output file and use rule mode. Keep subscription URLs private and separately confirm data-plane denial after revocation, since clients may keep a previously downloaded configuration.
@@ -132,10 +137,10 @@ Automatic groups use the controlled HTTPS URL configured with `--fallback-probe`
 
 ## Optional systemd user service
 
-Stop the foreground instance before starting its systemd unit. The service runs without root. For `home`, it reads state from `~/.local/share/ftlnav-hub/home`.
+Stop the foreground instance before starting its systemd unit. Run this example from the public Hub source checkout, which contains the unit template under `packaging/`. The service runs without root. For `home`, it reads state from `~/.local/state/ftlnav-hub/home`.
 
 ```sh
-install -D -m 0644 "$candidate/ftlnav-hub@.service" \
+install -D -m 0644 "packaging/ftlnav-hub@.service" \
   "$HOME/.config/systemd/user/ftlnav-hub@.service"
 systemctl --user daemon-reload
 systemctl --user enable --now ftlnav-hub@home.service

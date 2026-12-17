@@ -17,6 +17,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod snapshot;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Data {
     federation: Federation,

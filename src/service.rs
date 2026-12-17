@@ -17,6 +17,7 @@ use axum::{
     routing::{get, post},
     serve::Listener,
 };
+use ftlnav_ops::local_admin::{self as api, Frame};
 use ftlnav_spec::{
     BEGIN_PATH, CONFIRM_PATH, ErrorCode, MAX_BODY_BYTES, PAIR_PATH, PairBegin, PairConfirm,
     Problem, RULE_SET_PATH, SUBSCRIPTION_PATH, SYNC_PATH, SyncRequest, VERSION,
@@ -339,14 +340,13 @@ async fn local_loop(listener: UnixListener, shared: Arc<Shared>) -> Result<()> {
 }
 
 async fn local_request(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
-    let command: Command = timeout(LOCAL_INPUT_TIMEOUT, receive(&mut stream)).await??;
-    let outcome = match command {
-        Command::RulesRefresh => refresh_rules(&shared, None).await,
-        Command::RulesImport {
-            directory,
-            manifest,
-        } => refresh_rules(&shared, Some((directory, manifest))).await,
-        command => shared.app.lock().await.admin(command),
+    let frame = api::receive(&mut stream).await;
+    let outcome = match frame {
+        Ok(Frame::Read(request)) => snapshot(&shared, &request)
+            .await
+            .map_err(anyhow::Error::msg),
+        Ok(Frame::Legacy(command)) => legacy_command(&shared, command).await,
+        Err(code) => Err(anyhow::Error::msg(code)),
     };
     let response = match outcome {
         Ok(result) => LocalResponse::Success { result },
@@ -355,6 +355,30 @@ async fn local_request(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()
         },
     };
     timeout(LOCAL_OUTPUT_TIMEOUT, send(&mut stream, &response)).await?
+}
+
+async fn snapshot(shared: &Shared, request: &api::Request) -> Result<Value, &'static str> {
+    let (mut view, path) = shared.app.lock().await.snapshot(request)?;
+    // Never hold the business lock while inspecting a certificate.
+    let cert = api::certificate("https", &path).await;
+    if cert.status != "current" {
+        view.health = "degraded".into();
+    }
+    if request.offset == 0 {
+        view.certificates.push(cert);
+    }
+    api::encode(view)
+}
+
+async fn legacy_command(shared: &Shared, command: Command) -> Result<Value> {
+    match command {
+        Command::RulesRefresh => refresh_rules(shared, None).await,
+        Command::RulesImport {
+            directory,
+            manifest,
+        } => refresh_rules(shared, Some((directory, manifest))).await,
+        command => shared.app.lock().await.admin(command),
+    }
 }
 
 async fn refresh_rules(

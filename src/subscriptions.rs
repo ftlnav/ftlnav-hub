@@ -796,6 +796,15 @@ mod tests {
         accounts.reconcile(&mut federation, 60).unwrap();
         let binding = &accounts.subscriptions[&id].bindings[0];
         let original = binding.id;
+        assert_eq!(accounts.subscriptions[&id].expires_at, i64::MAX);
+        let mut lease = binding.clone();
+        lease.lease_until = 0;
+        lease.renew(100, 60, i64::MAX, 1000);
+        assert_eq!(lease.lease_until, 160);
+        lease.renew(101, 60, 140, 1000);
+        assert_eq!(lease.lease_until, 140);
+        lease.renew(102, 60, i64::MAX, 120);
+        assert_eq!(lease.lease_until, 120);
         assert_eq!(binding.scope, scope);
         assert!(
             accounts
@@ -863,6 +872,9 @@ mod tests {
         let recovered: Accounts = serde_json::from_str(&recorded).unwrap();
         let sub = recovered.find(&secret.0, now()).unwrap();
         assert_eq!(sub.id, id);
+        assert_eq!(sub.expires_at, i64::MAX);
+        assert!(sub.is_active(i64::MAX - 1));
+        assert!(!sub.is_active(i64::MAX));
         assert!(sub.nodes(&federation, now()).is_empty());
     }
 }

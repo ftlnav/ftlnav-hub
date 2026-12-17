@@ -478,7 +478,15 @@ async fn execute(options: Options) -> Result<Option<Value>> {
                 }
                 None => SubAction::List,
             };
-            subscription(root, action).await?
+            let mut result = subscription(root, action).await?;
+            if prompt {
+                terminal::subscription_dates(
+                    &mut result,
+                    crate::federation::now(),
+                    ftlnav_ops::terminal::locale(),
+                );
+            }
+            result
         }
         Action::Rules { action } => {
             let action = match action {
