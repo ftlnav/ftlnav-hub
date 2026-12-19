@@ -34,7 +34,7 @@ impl PolicyName {
         sets
     }
 
-    fn match_target(self) -> &'static str {
+    pub(crate) fn match_target(self) -> &'static str {
         match self {
             Self::DefaultProxy | Self::CnWhitelistV1 => "PROXY",
             Self::DefaultDirect | Self::GfwBlacklistV1 => "DIRECT",
@@ -120,7 +120,7 @@ fn domain_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
 }
 
-fn valid_domain(value: &str) -> bool {
+pub(crate) fn valid_domain(value: &str) -> bool {
     let value = value.strip_suffix('.').unwrap_or(value);
     !value.is_empty()
         && value.len() <= 253
@@ -142,7 +142,7 @@ pub enum RuleAction {
 }
 
 impl RuleAction {
-    fn target(self) -> &'static str {
+    pub(crate) fn target(self) -> &'static str {
         match self {
             Self::Reject => "REJECT",
             Self::ForceDirect => "DIRECT",
@@ -160,6 +160,15 @@ pub struct Override {
 }
 
 impl Override {
+    pub(crate) fn render(&self) -> String {
+        format!(
+            "{},{},{}",
+            self.kind.as_str(),
+            self.value,
+            self.action.target()
+        )
+    }
+
     pub fn parse(source: &str) -> Result<Self> {
         let mut fields = source.split(',').map(str::trim);
         let kind = match fields.next() {
@@ -502,6 +511,14 @@ fn https_url(value: &Url) -> bool {
         && value.query().is_none()
 }
 
+pub(crate) fn provider_target(set: RuleSet) -> &'static str {
+    if set == RuleSet::GfwDomain {
+        "PROXY"
+    } else {
+        "DIRECT"
+    }
+}
+
 pub fn render(profile: Profile<'_>) -> Result<String> {
     ensure!(
         https_url(profile.origin) && profile.origin.path() == "/",
@@ -611,17 +628,7 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
     );
 
     let overrides = normalize_overrides(profile.overrides)?;
-    let mut rules: Vec<_> = overrides
-        .iter()
-        .map(|entry| {
-            format!(
-                "{},{},{}",
-                entry.kind.as_str(),
-                entry.value,
-                entry.action.target()
-            )
-        })
-        .collect();
+    let mut rules: Vec<_> = overrides.iter().map(Override::render).collect();
     let mut rule_providers = BTreeMap::new();
     for set in profile.policy.providers() {
         let mut url = profile.origin.clone();
@@ -642,11 +649,7 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
             size_limit: MAX_COMPRESSED_BYTES,
         };
         rule_providers.insert(set.as_str(), provider);
-        let target = if set == RuleSet::GfwDomain {
-            "PROXY"
-        } else {
-            "DIRECT"
-        };
+        let target = provider_target(set);
         rules.push(format!("RULE-SET,{},{target}", set.as_str()));
     }
     rules.push(format!("MATCH,{}", profile.policy.match_target()));

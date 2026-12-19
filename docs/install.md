@@ -7,7 +7,7 @@ FTL Nav Hub targets GNU/Linux x86_64. It serves Hub HTTPS and maintains its own 
 The public download channel is not open. Obtain the exact archive, full SHA-256 and byte count from a trusted handoff. The package contains `install.py`. Python 3, GNU/Linux x86_64 and an unprivileged account are required. The installer verifies the archive structure, digest, size, BUILD-INFO, executable version and license. An existing binary requires `--replace`, which retains the previous executable in `~/.local/bin/.ftlnav-hub.previous`. It does not initialize an instance or start a service.
 
 ```sh
-python3 packaging/install.py --version 0.1.0-rc.6 \
+python3 packaging/install.py --version 0.1.0-rc.7 \
   --archive /path/to/ftlnav-hub-linux-x86_64-COMMIT.tar.gz \
   --sha256 FULL_64_HEX_DIGEST --bytes ARCHIVE_SIZE
 ```
@@ -172,3 +172,29 @@ systemctl --user disable --now ftlnav-hub@home.service
 ```
 
 If the shared Hub executable and template have no other instances, remove those files and run `systemctl --user daemon-reload`. Keep state and TLS materials until their retention or removal is separately decided.
+
+## Device onboarding and routing
+
+Run `ftlnav-hub onboard` in a terminal. Select or create a user and device, check the IDs for similar names, then choose endpoints, policy, expiry and delivery. Review the whole plan before confirming. “All” fixes today's list. Future grants do not extend it. Check `published` against `expected` and wait for `publication=ready` before handing off. If interrupted, inspect `sub list`, the private directory (including hidden staging files) and publication status before retrying. A missing link cannot be recovered from its digest. Reuse a valid file or explicitly approve URL rotation on the existing subscription. Treat orphan files as secrets.
+
+Use `ftlnav-hub sub` to edit the selected subscription, overrides and groups or to pause, resume, revoke and finally delete. `sub legacy` opens the UUID menu. URL rotation invalidates refresh links. Credential rotation changes proxy access. Check synchronization and test fresh connections separately from existing streams. Use select for manual choice. Automatic url-test and fallback groups require a controlled HTTPS probe and scoped members.
+
+Choose a new file in your own existing 0700 directory without symlinks. This directory requirement also applies to existing sub create and rotate-url scripts. Check their output paths before upgrading. Keep all outputs private (0600). For a second export, supply the original protected URL file and a new destination.
+
+```sh
+ftlnav-hub sub export "$ID" --url-file "$DIR/link" --format yaml --output "$DIR/profile.yaml"
+ftlnav-hub sub export "$ID" --url-file "$DIR/link" --format qr --output "$DIR/link.png"
+```
+
+In FlClash, add a profile by URL for refresh or import the YAML file as a snapshot. It includes credentials and may fetch rule providers, but it cannot refresh the full subscription. The PNG and confirmed terminal QR encode the same reusable HTTPS link. Keep them off shared screens and logs. If the client lacks a working scanner, use URL or file import. Scanner availability varies by platform. This flow gives no native pairing identity.
+
+```sh
+ftlnav-hub rules inspect
+ftlnav-hub rules browse cn-domain --offset 0 --limit 10
+ftlnav-hub rules explain example.org --subscription "$ID"
+ftlnav-hub rules stage "$DATA" --manifest "$DIR/manifest.json"
+ftlnav-hub rules activate "$CANDIDATE_ID"
+ftlnav-hub rules rollback --expected-id "$PREVIOUS_ID"
+```
+
+Inspect the active source, versions, hashes and counts first. Explanation uses current verified data, ordered overrides and the policy's sets and final action. It cannot predict runtime DNS or probe results. Refresh retains the built-in pin. For an operator update, independently authenticate the manifest before staging it as a private file. Use source `operator-verified`, a short version label and a files array of exactly five objects with set, bytes and sha256. A matching digest alone cannot authenticate the source. Inspect the staged ID before activation. The current manifest commits the switch. After interruption, inspect it again and recheck the previous ID before rule rollback. Authorized conditional rule requests can reuse unchanged bytes. Keep subscription responses out of shared caches. Executable rollback uses `update --rollback` with compatible current state. Never restore an older authorization database.

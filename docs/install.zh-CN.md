@@ -7,7 +7,7 @@
 公开下载渠道尚未开放。先从受信渠道取得精确归档、完整 SHA-256 和字节数。归档内提供 `install.py`，公共源码的 `packaging/install.py` 也可使用。需要 Python 3、GNU/Linux x86_64 和普通用户账户。安装器检查结构、摘要、大小、BUILD-INFO、程序版本及许可。已有二进制须显式传入 `--replace`，上一版保留在 `~/.local/bin/.ftlnav-hub.previous`。安装器不初始化实例、不启动服务。
 
 ```sh
-python3 packaging/install.py --version 0.1.0-rc.6 \
+python3 packaging/install.py --version 0.1.0-rc.7 \
   --archive /path/to/ftlnav-hub-linux-x86_64-COMMIT.tar.gz \
   --sha256 完整64位摘要 --bytes 归档字节数
 ```
@@ -42,3 +42,29 @@ Profile 和 Dotfiles 是可选项。CLI 参数优先，默认配置和状态使�
 可选 Console 以同一系统用户身份连接 Hub 的本机 `admin.sock`，使用 `operation=local_snapshot`、`version=1`、`product=hub`、从 `status --json` 读出的 Hub ID，以及受限的分页参数读取用户、设备、订阅、策略、配对和 Grant 状态。公网 HTTPS 没有管理接口。Console 不接收订阅 URL、Token、私钥或任意管理员命令。已有 CLI 的 JSON 字段和类型保持兼容。
 
 无期限订阅在人类交互列表显示“无期限”或 “Never expires”。旧 JSON 的 `expires_at` 保持整数 `9223372036854775807`，本机管理 v1 则给出 `expires_at: null`。有限期使用 UTC 时间，例如 `2030-01-02T03:04:05Z`，状态与 `expired` 标记分开。暂停、撤销和到期有不同语义。底层代理授权租期单独计算和续期，无期限订阅不等于无限代理租期。
+
+## 设备接入与路由
+
+在终端运行 `ftlnav-hub onboard`。查找或新建用户与设备，重名时核对 ID，再选择端点、策略、期限和交付方式。核对预览后确认。“全部”固定当前选择，后续 Grant 不会自动加入。回执的 `capability_file` 是保护文件，`published` 和 `expected` 分别是已发布数和预期数。等到 `publication=ready` 再交付。中断后先检查 `sub list`、私有目录（含隐藏暂存文件）和发布状态，避免重复创建。摘要无法恢复原链接。请复用有效文件，确实遗失时再明确批准为原订阅轮换 URL。残留文件同样保密。
+
+用 `ftlnav-hub sub` 编辑选中订阅、覆盖规则和组，或暂停、恢复、撤销及最终删除。`sub legacy` 保留 UUID 菜单。轮换 URL 使旧刷新链接失效，轮换凭据改变代理访问权。核对同步结果，分别验证新连接和已有流。手动选择用 select，自动组 url-test 和 fallback 需范围内成员及可控 HTTPS 探测地址。
+
+使用本人已有的 0700 目录，不经过符号链接，输出到新的 0600 文件。已有 sub create 和 rotate-url 脚本也需满足此要求，请在升级前检查输出路径。再次导出需提供原有保护链接文件和新路径。
+
+```sh
+ftlnav-hub sub export "$ID" --url-file "$DIR/link" --format yaml --output "$DIR/profile.yaml"
+ftlnav-hub sub export "$ID" --url-file "$DIR/link" --format qr --output "$DIR/link.png"
+```
+
+在 FlClash 通过 URL 添加可刷新的配置，或从文件导入 YAML 快照。快照包含凭据，规则提供器仍可下载数据，整份配置无法自动刷新。PNG 和另行确认后显示的终端二维码都携带可复用的 HTTPS 链接，避免录屏和日志。各平台扫码能力不同，扫码不可用时直接导入 URL 或文件。这种兼容接入不提供原生配对身份。
+
+```sh
+ftlnav-hub rules inspect
+ftlnav-hub rules browse cn-domain --offset 0 --limit 10
+ftlnav-hub rules explain example.org --subscription "$ID"
+ftlnav-hub rules stage "$DATA" --manifest "$DIR/manifest.json"
+ftlnav-hub rules activate "$CANDIDATE_ID"
+ftlnav-hub rules rollback --expected-id "$PREVIOUS_ID"
+```
+
+先查当前来源、版本、摘要和计数。解释器按当前已核验数据、覆盖规则顺序及所选策略的规则集和兜底动作判断，不预测运行时 DNS 与探测结果。refresh 保留内建固定版本。自行更新前，先从独立可信渠道核实清单，再用私有文件暂存。清单包含 source（`operator-verified`）、简短 version 和 files 数组，五项各含 set、bytes、sha256。单靠摘要匹配无法证明来源。核对候选 ID 后激活，当前清单是切换提交点。中断后重新检查清单，回退规则前核对前驱 ID。授权通过的规则条件请求可复用未变内容，订阅响应不得进入共享缓存。程序回退使用 `update --rollback` 和兼容的当前状态，禁止回灌旧授权数据库。

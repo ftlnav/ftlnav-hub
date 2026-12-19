@@ -98,6 +98,21 @@ pub enum Command {
         delete: bool,
     },
     SubList,
+    Onboard {
+        user: Option<Uuid>,
+        user_name: Option<String>,
+        device: Option<Uuid>,
+        device_name: Option<String>,
+        profile: ProfileEdit,
+    },
+    ExportSubscription {
+        id: Uuid,
+        url: String,
+        yaml: bool,
+    },
+    RuleTask {
+        task: crate::rule_tasks::Task,
+    },
     SubCreate {
         device: Uuid,
         profile: ProfileEdit,
@@ -261,10 +276,23 @@ impl App {
         Ok(rule)
     }
 
+    pub fn routing(&self, id: Option<Uuid>) -> Result<(policy::PolicyName, Vec<policy::Override>)> {
+        let Some(id) = id else {
+            return Ok((self.config.default_policy, Vec::new()));
+        };
+        let sub = self
+            .data
+            .accounts
+            .subscriptions
+            .get(&id)
+            .context("unknown subscription")?;
+        Ok((sub.policy, sub.overrides.clone()))
+    }
+
     pub fn admin(&mut self, operation: Command) -> Result<Value> {
         match operation {
             Command::Status => Ok(json!({"service":"running", "hub_id": self.config.hub_id, "name": self.config.name,
-                "origin": self.config.origin, "users": self.data.accounts.users.len(),
+                "origin": self.config.origin, "probe_configured":self.config.fallback_probe.is_some(), "users": self.data.accounts.users.len(),
                 "devices": self.data.accounts.devices.len(), "subscriptions": self.data.accounts.subscriptions.len()})),
             Command::Backup => Ok(serde_json::to_value(self.backup())?),
             Command::PolicyDefault => Ok(json!({"default_policy":self.config.default_policy})),
@@ -311,6 +339,64 @@ impl App {
             Command::SubList => Ok(json!(self.data.accounts.subscriptions.values().map(|sub| {
                 public_subscription(sub, &self.data.federation)
             }).collect::<Vec<_>>())),
+            Command::RuleTask { .. } => unreachable!("rule tasks run outside the Hub transaction"),
+            Command::ExportSubscription { id, url, yaml } => {
+                let secret = url.strip_prefix(&self.config.origin)
+                    .and_then(|part| part.strip_prefix("/s/"))
+                    .context("protected link belongs to another origin")?;
+                let sub = self.data.accounts.find(secret, federation::now())
+                    .filter(|s| s.id == id).context("link does not match an active subscription")?;
+                let count = sub.nodes(&self.data.federation, federation::now()).len();
+                let ready = count > 0 && count == sub.scope.len()
+                    && rules::current(self.database.root())?.is_some();
+                let mut receipt = json!({"subscription_id":id,"published":count,
+                    "expected":sub.scope.len(),"ready":ready});
+                if yaml && ready {
+                    receipt["snapshot"] = Value::String(self.profile(secret)?);
+                }
+                Ok(receipt)
+            }
+            Command::Onboard { user, user_name, device, device_name, mut profile } => self.mutate(|config, data| {
+                use subscriptions::Scope;
+                let selected = profile.scope.as_ref().context("select at least one endpoint")?;
+                let available = data.federation.catalog().into_iter()
+                    .filter(|(_,_,ep)| ep.enabled && ep.health == EndpointHealth::Ready)
+                    .map(|(pair,_,ep)| Scope {pair,endpoint:ep.endpoint_id})
+                    .collect::<std::collections::BTreeSet<_>>();
+                ensure!(!selected.is_empty() && selected.iter().all(|s| available.contains(s))
+                    && selected.iter().collect::<std::collections::BTreeSet<_>>().len()==selected.len(),
+                    "select distinct, currently ready, authorized endpoints");
+                let accounts=&mut data.accounts;
+                // Resolve existing identities by ID only. Two concurrent submissions
+                // cannot silently attach to a newly created namesake.
+                let user_id=match (user,user_name) {
+                    (Some(id),None) => id,
+                    (None,Some(name)) => {
+                        let name=subscriptions::name(&name)?;
+                        ensure!(!accounts.users.values().any(|x|x.name==name),"user already exists; select it by name");
+                        accounts.add_user(&name)?.id
+                    }
+                    _ => anyhow::bail!("choose one user"),
+                };
+                let device_id=match (device,device_name) {
+                    (Some(id),None) => {
+                        ensure!(accounts.devices.get(&id).is_some_and(|d|d.user==user_id),"device belongs to another user");
+                        id
+                    }
+                    (None,Some(name)) => {
+                        let name=subscriptions::name(&name)?;
+                        ensure!(!accounts.devices.values().any(|x|x.user==user_id && x.name==name),
+                            "device already exists; select it by name");
+                        accounts.add_device(user_id,&name)?.id
+                    }
+                    _ => anyhow::bail!("choose one device"),
+                };
+                profile.policy=Some(profile.policy.unwrap_or(config.default_policy));
+                require_group_probe(config,&profile)?;
+                let (id,token)=accounts.create(&data.federation,device_id,profile)?;
+                Ok(json!({"user_id":user_id,"device_id":device_id,"subscription_id":id,
+                    "url":format!("{}/s/{}",config.origin,token.0)}))
+            }),
             Command::SubCreate { device, mut profile } => self.mutate(|config, data| {
                 profile.policy = Some(profile.policy.unwrap_or(config.default_policy));
                 require_group_probe(config, &profile)?;
@@ -358,6 +444,7 @@ fn public_subscription(sub: &Subscription, federation: &Federation) -> Value {
             "publishable": active, "observation": observed})
     }).collect();
     json!({"id": sub.id, "device": sub.device, "phase": sub.phase, "policy": sub.policy,
+        "new_authentication_revocation_confirmed":sub.revocation_confirmed(federation),
         "overrides": sub.overrides, "scope": sub.scope, "groups":sub.groups, "expires_at": sub.expires_at, "bindings": bindings})
 }
 

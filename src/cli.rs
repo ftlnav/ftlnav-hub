@@ -25,6 +25,13 @@ use std::{
 };
 use uuid::Uuid;
 
+mod delivery;
+mod guided;
+
+pub(crate) async fn pick_subscription(root: &Path) -> Result<Option<Uuid>> {
+    guided::pick_subscription(root).await
+}
+
 #[derive(Parser)]
 #[command(
     name = "ftlnav-hub",
@@ -68,6 +75,8 @@ enum Action {
         #[command(subcommand)]
         action: Option<UserAction>,
     },
+    /// Connect a device and save a private link (TTY) / 接入设备并保存私有链接
+    Onboard,
     /// Manage per-device subscriptions.
     Sub {
         #[command(subcommand)]
@@ -267,6 +276,18 @@ impl From<ProfileFlags> for ProfileEdit {
 #[derive(Subcommand)]
 enum SubAction {
     List,
+    /// Open the original ID prompt (TTY) / 使用原有 ID 菜单
+    Legacy,
+    /// Export a link, YAML snapshot or QR PNG / 导出链接、YAML 快照或二维码
+    Export {
+        id: Uuid,
+        #[arg(long)]
+        url_file: PathBuf,
+        #[arg(long, value_enum)]
+        format: delivery::Format,
+        #[arg(long)]
+        output: PathBuf,
+    },
     Create {
         device: Uuid,
         #[command(flatten)]
@@ -310,6 +331,8 @@ enum PolicyAction {
 
 #[derive(Subcommand)]
 enum RulesAction {
+    #[command(flatten)]
+    Task(crate::rule_tasks::Task),
     Status,
     Refresh,
     Import {
@@ -376,6 +399,7 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             None | Some(terminal::MenuAction::Quit) => return Ok(None),
             Some(terminal::MenuAction::Init) => Action::Init(InitFlags::default()),
             Some(terminal::MenuAction::Status) => Action::Status,
+            Some(terminal::MenuAction::Onboard) => Action::Onboard,
             Some(terminal::MenuAction::Outpost) => Action::Outpost { action: None },
             Some(terminal::MenuAction::User) => Action::User { action: None },
             Some(terminal::MenuAction::Sub) => Action::Sub { action: None },
@@ -467,15 +491,21 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             };
             user(root, action).await?
         }
+        Action::Onboard => {
+            ensure!(prompt, "onboard requires an interactive terminal");
+            return guided::onboard(root).await;
+        }
         Action::Sub { action } => {
             let action = match action {
-                Some(action) => action,
-                None if prompt => {
+                None if prompt => return guided::manage(root).await,
+                Some(SubAction::Legacy) => {
+                    ensure!(prompt, "legacy menu requires an interactive terminal");
                     let Some(action) = guided_sub()? else {
                         return Ok(None);
                     };
                     action
                 }
+                Some(action) => action,
                 None => SubAction::List,
             };
             let mut result = subscription(root, action).await?;
@@ -491,20 +521,11 @@ async fn execute(options: Options) -> Result<Option<Value>> {
         Action::Rules { action } => {
             let action = match action {
                 Some(value) => value,
-                None if prompt => match terminal::choose(
-                    "Rule data",
-                    &[
-                        ("status", "Status", "查看状态"),
-                        ("refresh", "Refresh", "刷新规则集"),
-                    ],
-                )? {
-                    Some("refresh") => RulesAction::Refresh,
-                    Some(_) => RulesAction::Status,
-                    None => return Ok(None),
-                },
+                None if prompt => return crate::rule_tasks::menu(root).await,
                 None => RulesAction::Status,
             };
             let command = match action {
+                RulesAction::Task(task) => Command::RuleTask { task },
                 RulesAction::Status => Command::RulesStatus,
                 RulesAction::Refresh => Command::RulesRefresh,
                 RulesAction::Import {
@@ -515,7 +536,7 @@ async fn execute(options: Options) -> Result<Option<Value>> {
                     manifest: manifest.map(std::fs::canonicalize).transpose()?,
                 },
             };
-            service::call(root, command).await?
+            crate::rule_tasks::run(root, command).await?
         }
         Action::Instances => json!({"instances":layout.list()?}),
         Action::Cert { action } => {
@@ -775,6 +796,13 @@ async fn user(root: &Path, action: UserAction) -> Result<Value> {
 async fn subscription(root: &Path, action: SubAction) -> Result<Value> {
     let command = match action {
         SubAction::List => Command::SubList,
+        SubAction::Legacy => unreachable!("handled before dispatch"),
+        SubAction::Export {
+            id,
+            url_file,
+            format,
+            output,
+        } => return delivery::export(root, id, &url_file, format, &output).await,
         SubAction::Create {
             device,
             profile,
@@ -1071,6 +1099,9 @@ async fn write_capability(
     field: &str,
     invitation_bundle: bool,
 ) -> Result<Value> {
+    if field == "url" {
+        return delivery::save_link(root, request, path).await;
+    }
     let mut file = create_output(path)?;
     let result = async {
         let mut value = service::call(root, request).await?;
