@@ -17,7 +17,10 @@ use axum::{
     routing::{get, post},
     serve::Listener,
 };
-use ftlnav_ops::local_admin::{self as api, Frame};
+use ftlnav_ops::{
+    local_admin::{self as api, Frame},
+    local_admin_v2 as v2,
+};
 use ftlnav_spec::{
     BEGIN_PATH, CONFIRM_PATH, ErrorCode, MAX_BODY_BYTES, PAIR_PATH, PairBegin, PairConfirm,
     Problem, RULE_SET_PATH, SUBSCRIPTION_PATH, SYNC_PATH, SyncRequest, VERSION,
@@ -55,6 +58,7 @@ const RULE_WRITE_TIMEOUT: Duration = Duration::from_secs(180);
 struct Shared {
     root: PathBuf,
     app: Mutex<App>,
+    coordinator: Mutex<v2::OperationCoordinator>,
     rules_write: Mutex<()>,
     public_requests: Semaphore,
 }
@@ -106,6 +110,7 @@ pub async fn run(root: &Path) -> Result<()> {
     let shared = Arc::new(Shared {
         root: root.to_owned(),
         app: Mutex::new(app),
+        coordinator: Mutex::new(v2::OperationCoordinator::open(root)),
         rules_write: Mutex::new(()),
         public_requests: Semaphore::new(64),
     });
@@ -372,20 +377,364 @@ async fn local_loop(listener: UnixListener, shared: Arc<Shared>) -> Result<()> {
 
 async fn local_request(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
     let frame = api::receive(&mut stream).await;
-    let outcome = match frame {
-        Ok(Frame::Read(request)) => snapshot(&shared, &request)
+    match frame {
+        Ok(Frame::V2(request)) => {
+            let envelope = handle_v2(&shared, request).await;
+            let bytes = match envelope.encode() {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let fallback = v2::ResponseEnvelope::err(
+                        envelope.request_id,
+                        envelope.instance_id,
+                        envelope.revision,
+                        envelope.observed_at,
+                        err,
+                    );
+                    serde_json::to_vec(&fallback)?
+                }
+            };
+            timeout(LOCAL_OUTPUT_TIMEOUT, async {
+                stream.write_all(&bytes).await?;
+                stream.shutdown().await?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?
+        }
+        other => {
+            let outcome = match other {
+                Ok(Frame::Read(request)) => snapshot(&shared, &request)
+                    .await
+                    .map_err(anyhow::Error::msg),
+                Ok(Frame::Legacy(command)) => legacy_command(&shared, command).await,
+                Ok(Frame::V2(_)) => unreachable!(),
+                Err(code) => Err(anyhow::Error::msg(code)),
+            };
+            let response = match outcome {
+                Ok(result) => LocalResponse::Success { result },
+                Err(error) => LocalResponse::Error {
+                    error: error.to_string(),
+                },
+            };
+            timeout(LOCAL_OUTPUT_TIMEOUT, send(&mut stream, &response)).await?
+        }
+    }
+}
+
+async fn handle_v2(shared: &Shared, request: v2::Request) -> v2::ResponseEnvelope {
+    let (instance_id, revision) = {
+        let app = shared.app.lock().await;
+        (app.instance_id_string(), app.state_revision())
+    };
+    let observed_at = v2::now_utc();
+    if let Err(err) = request.check_instance(v2::Product::Hub, &instance_id) {
+        return v2::ResponseEnvelope::err(
+            request.request_id,
+            instance_id,
+            revision,
+            observed_at,
+            err,
+        );
+    }
+    let result = dispatch_v2(shared, &request).await;
+    let final_rev = shared.app.lock().await.state_revision();
+    let final_obs = v2::now_utc();
+    match result {
+        Ok(value) => {
+            v2::ResponseEnvelope::ok(request.request_id, instance_id, final_rev, final_obs, value)
+        }
+        Err(err) => {
+            v2::ResponseEnvelope::err(request.request_id, instance_id, final_rev, final_obs, err)
+        }
+    }
+}
+
+async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2::ErrorBody> {
+    use crate::app::admin_v2::{
+        RulesActivatePayload, RulesRollbackPayload, RulesStagePayload, domain_err, parse_params,
+        parse_uuid,
+    };
+    use v2::{
+        Action, CommitOutcome, CommitParams, CommitReady, DeliveryParams, ErrorBody, ErrorCode,
+        IdParams, ListParams, Method, OperationState, PlanParams, RulesExplainParams,
+        RulesSearchParams,
+    };
+
+    match request.method {
+        Method::Snapshot => {
+            let list: ListParams = parse_params(&request.params)?;
+            let offset = list.validate()? as u32;
+            let v1_req = api::Request {
+                operation: api::Operation::LocalSnapshot,
+                version: api::VERSION,
+                product: "hub".into(),
+                instance_id: request.instance_id.clone(),
+                offset,
+                limit: list.limit,
+            };
+            snapshot(shared, &v1_req)
+                .await
+                .map_err(|code| ErrorBody::new(ErrorCode::Unavailable, code))
+        }
+        Method::CertificatesStatus => {
+            let cert_path = shared.app.lock().await.tls_cert_path();
+            let leaf = api::certificate("https", &cert_path).await;
+            let layout = ftlnav_ops::instance::Layout::resolve(
+                ftlnav_ops::instance::Product::Hub,
+                None,
+                Some(shared.root.clone()),
+            )
+            .ok();
+            let renewable = layout
+                .as_ref()
+                .and_then(|l| {
+                    ftlnav_ops::certificate::Certificates::new(l)
+                        .renewable()
+                        .ok()
+                })
+                .unwrap_or(false);
+            let timer_next = match layout
+                .as_ref()
+                .and_then(|l| ftlnav_ops::lifecycle::Services::new(l).ok())
+            {
+                Some(s) => s.renewal_status().await.ok().flatten(),
+                None => None,
+            };
+            Ok(serde_json::json!({
+                "certificates": [leaf],
+                "managed_renewable": renewable,
+                "next_scheduled_renewal": timer_next,
+            }))
+        }
+        Method::LifecycleStatus => {
+            let layout = ftlnav_ops::instance::Layout::resolve(
+                ftlnav_ops::instance::Product::Hub,
+                None,
+                Some(shared.root.clone()),
+            )
+            .map_err(domain_err)?;
+            let unit_status = match ftlnav_ops::lifecycle::Services::new(&layout) {
+                Ok(services) => services.status().await.ok(),
+                Err(_) => None,
+            };
+            Ok(serde_json::json!({
+                "service": "running",
+                "pid": std::process::id(),
+                "systemd": unit_status,
+            }))
+        }
+        Method::RulesCatalog => rules::inspect(&shared.root).await.map_err(domain_err),
+        Method::RulesSearch => {
+            let p: RulesSearchParams = parse_params(&request.params)?;
+            let set = ftlnav_spec::RuleSet::parse(&p.set)
+                .ok_or_else(|| ErrorBody::new(ErrorCode::ValidationFailed, "unknown rule set"))?;
+            rules::query::search(&shared.root, set, p.query.as_deref(), p.offset, p.limit)
+                .await
+                .map_err(domain_err)
+        }
+        Method::RulesExplain => {
+            let p: RulesExplainParams = parse_params(&request.params)?;
+            if p.policy.is_some() && p.subscription_id.is_some() {
+                return Err(ErrorBody::new(
+                    ErrorCode::ValidationFailed,
+                    "choose either a subscription_id or a policy",
+                ));
+            }
+            let sub_id = p.subscription_id.as_deref().map(parse_uuid).transpose()?;
+            let explicit_policy = p
+                .policy
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<crate::policy::PolicyName>()
+                        .map_err(|e| ErrorBody::new(ErrorCode::ValidationFailed, e.to_string()))
+                })
+                .transpose()?;
+            let (default_policy, overrides) = shared
+                .app
+                .lock()
+                .await
+                .routing(sub_id)
+                .map_err(domain_err)?;
+            rules::query::explain(
+                &shared.root,
+                &p.target,
+                explicit_policy.unwrap_or(default_policy),
+                &overrides,
+            )
             .await
-            .map_err(anyhow::Error::msg),
-        Ok(Frame::Legacy(command)) => legacy_command(&shared, command).await,
-        Err(code) => Err(anyhow::Error::msg(code)),
-    };
-    let response = match outcome {
-        Ok(result) => LocalResponse::Success { result },
-        Err(error) => LocalResponse::Error {
-            error: error.to_string(),
-        },
-    };
-    timeout(LOCAL_OUTPUT_TIMEOUT, send(&mut stream, &response)).await?
+            .map_err(domain_err)
+        }
+        Method::OperationsGet => {
+            let p: IdParams = parse_params(&request.params)?;
+            let coord = shared.coordinator.lock().await;
+            let op = coord
+                .get_operation(&p.id)
+                .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown operation"))?;
+            serde_json::to_value(op)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode operation failed"))
+        }
+        Method::OperationsList => {
+            let query: ListParams = parse_params(&request.params)?;
+            let items = shared.coordinator.lock().await.list_operations();
+            let (page, next_cursor, total) = query.page(items)?;
+            Ok(serde_json::json!({"items": page, "total": total, "next_cursor": next_cursor}))
+        }
+        Method::OperationsPlan => {
+            let p: PlanParams = parse_params(&request.params)?;
+            let (rev, impact) = {
+                let app = shared.app.lock().await;
+                let rev = app.state_revision();
+                let impact = app.v2_plan(p.action, p.resource_id.as_deref(), &p.payload)?;
+                (rev, impact)
+            };
+            let mut coord = shared.coordinator.lock().await;
+            let plan = coord.create_plan(&p, &rev, None, impact, v2::now_unix())?;
+            serde_json::to_value(plan)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode plan failed"))
+        }
+        Method::OperationsCommit => {
+            let p: CommitParams = parse_params(&request.params)?;
+            let current_rev = shared.app.lock().await.state_revision();
+            let ticket = {
+                let mut coord = shared.coordinator.lock().await;
+                match coord.prepare_commit(&p, &current_rev, None, v2::now_unix())? {
+                    CommitReady::Replay(record) => {
+                        return serde_json::to_value(record).map_err(|_| {
+                            ErrorBody::new(ErrorCode::Unavailable, "encode operation failed")
+                        });
+                    }
+                    CommitReady::Execute(ticket) => ticket,
+                }
+            };
+            let exec = match ticket.action {
+                Action::RulesRefresh => {
+                    let _writer = shared.rules_write.try_lock().map_err(|_| {
+                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
+                    })?;
+                    timeout(RULE_WRITE_TIMEOUT, rules::refresh(&shared.root))
+                        .await
+                        .map_err(|_| ErrorBody::new(ErrorCode::Timeout, "rule refresh timed out"))?
+                        .map_err(domain_err)
+                        .and_then(|v| {
+                            serde_json::to_value(v).map(|val| (val, None)).map_err(|_| {
+                                ErrorBody::new(ErrorCode::Unavailable, "encode rules failed")
+                            })
+                        })
+                }
+                Action::RulesStage => {
+                    let sp: RulesStagePayload = parse_params(&ticket.payload)?;
+                    let _writer = shared.rules_write.try_lock().map_err(|_| {
+                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
+                    })?;
+                    timeout(
+                        RULE_WRITE_TIMEOUT,
+                        rules::stage(
+                            &shared.root,
+                            Path::new(&sp.directory),
+                            Path::new(&sp.manifest),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| ErrorBody::new(ErrorCode::Timeout, "rule staging timed out"))?
+                    .map(|val| (val, None))
+                    .map_err(domain_err)
+                }
+                Action::RulesActivate => {
+                    let ap: RulesActivatePayload = parse_params(&ticket.payload)?;
+                    let _writer = shared.rules_write.try_lock().map_err(|_| {
+                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
+                    })?;
+                    timeout(RULE_WRITE_TIMEOUT, rules::activate(&shared.root, &ap.id))
+                        .await
+                        .map_err(|_| {
+                            ErrorBody::new(ErrorCode::Timeout, "rule activation timed out")
+                        })?
+                        .map(|val| (val, None))
+                        .map_err(domain_err)
+                }
+                Action::RulesRollback => {
+                    let rp: RulesRollbackPayload = parse_params(&ticket.payload)?;
+                    let _writer = shared.rules_write.try_lock().map_err(|_| {
+                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
+                    })?;
+                    timeout(
+                        RULE_WRITE_TIMEOUT,
+                        rules::rollback(&shared.root, rp.expected_id),
+                    )
+                    .await
+                    .map_err(|_| ErrorBody::new(ErrorCode::Timeout, "rule rollback timed out"))?
+                    .map(|val| (val, None))
+                    .map_err(domain_err)
+                }
+                Action::CertificateRenew => {
+                    let host = shared.app.lock().await.origin_host();
+                    let layout = ftlnav_ops::instance::Layout::resolve(
+                        ftlnav_ops::instance::Product::Hub,
+                        None,
+                        Some(shared.root.clone()),
+                    )
+                    .map_err(domain_err)?;
+                    let certs = ftlnav_ops::certificate::Certificates::new(&layout);
+                    match certs.renew_for(true, host.as_deref()).await {
+                        Ok(Some(_)) => Ok((serde_json::json!({"renewed": true}), None)),
+                        Ok(None) => Err(ErrorBody::new(
+                            ErrorCode::NotSupported,
+                            "certificate is externally managed and cannot be auto-renewed",
+                        )),
+                        Err(e) => Err(domain_err(e)),
+                    }
+                }
+                Action::CertificateSchedule => {
+                    let layout = ftlnav_ops::instance::Layout::resolve(
+                        ftlnav_ops::instance::Product::Hub,
+                        None,
+                        Some(shared.root.clone()),
+                    )
+                    .map_err(domain_err)?;
+                    let services =
+                        ftlnav_ops::lifecycle::Services::new(&layout).map_err(domain_err)?;
+                    let timer = services.install_renewal().await.map_err(domain_err)?;
+                    Ok((serde_json::json!({"timer": timer}), None))
+                }
+                _ => {
+                    let mut app = shared.app.lock().await;
+                    app.v2_execute_sync(
+                        ticket.action,
+                        ticket.resource_id.as_deref(),
+                        &ticket.payload,
+                    )
+                }
+            };
+            let rev_after = shared.app.lock().await.state_revision();
+            let outcome = match exec {
+                Ok((summary, delivery)) => CommitOutcome {
+                    state: OperationState::Succeeded,
+                    revision_after: rev_after,
+                    summary: Some(summary),
+                    error: None,
+                    delivery,
+                },
+                Err(err) => CommitOutcome {
+                    state: OperationState::Failed,
+                    revision_after: rev_after,
+                    summary: None,
+                    error: Some(err),
+                    delivery: None,
+                },
+            };
+            let mut coord = shared.coordinator.lock().await;
+            let record = coord.record_outcome(&ticket, outcome, v2::now_unix())?;
+            serde_json::to_value(record)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode operation failed"))
+        }
+        Method::OperationsDelivery => {
+            let p: DeliveryParams = parse_params(&request.params)?;
+            let mut coord = shared.coordinator.lock().await;
+            let delivered = coord.consume_delivery(&p, v2::now_unix())?;
+            serde_json::to_value(delivered)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode delivery failed"))
+        }
+        other => shared.app.lock().await.v2_read_sync(other, &request.params),
+    }
 }
 
 async fn snapshot(shared: &Shared, request: &api::Request) -> Result<Value, &'static str> {

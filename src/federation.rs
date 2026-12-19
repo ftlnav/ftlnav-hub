@@ -349,6 +349,24 @@ impl Federation {
         self.pairs.get_mut(&id).ok_or(UNAUTHORIZED)
     }
 
+    pub fn invitations_summary(&self) -> Vec<serde_json::Value> {
+        let instant = now();
+        self.invitations
+            .iter()
+            .filter(|(_, inv)| inv.expires_at.saturating_add(INVITATION_HISTORY_SECS) > instant)
+            .map(|(id, inv)| {
+                serde_json::json!({
+                    "invitation_id": id,
+                    "hub_id": inv.hub_id,
+                    "expires_at": ftlnav_ops::local_admin::utc(inv.expires_at),
+                    "expired": inv.expires_at <= instant,
+                    "reserved_pair": inv.reserved_pair,
+                    "cancelled": inv.cancelled,
+                })
+            })
+            .collect()
+    }
+
     pub fn catalog(&self) -> Vec<(Uuid, Grant, Endpoint)> {
         let instant = now();
         self.pairs

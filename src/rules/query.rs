@@ -123,20 +123,48 @@ fn scan(
 }
 
 pub async fn browse(root: &Path, set: RuleSet, offset: usize, limit: usize) -> Result<Value> {
+    search(root, set, None, offset, limit).await
+}
+
+pub async fn search(
+    root: &Path,
+    set: RuleSet,
+    query: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
     ensure!(
         (1..=100).contains(&limit),
         "page limit must be between 1 and 100"
     );
+    let needle = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| {
+            ensure!(q.len() <= 128, "rule search query exceeds 128 bytes");
+            Ok::<_, anyhow::Error>(q.to_ascii_lowercase())
+        })
+        .transpose()?;
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         let version = current(&root)?.context("no validated rule version is active")?;
         let mut entries = Vec::new();
         let mut total = 0;
         let rule_count = scan(&root, &version, set, |entry| {
-            if total >= offset && entries.len() < limit {
-                entries.push(json!(entry));
+            let matched = needle.as_deref().is_none_or(|q| match entry {
+                Entry::Exact { value } | Entry::Suffix { value } | Entry::Subdomains { value } => {
+                    value.to_ascii_lowercase().contains(q)
+                }
+                Entry::Range { from, to } => {
+                    from.to_string().contains(q) || to.to_string().contains(q)
+                }
+            });
+            if matched {
+                if total >= offset && entries.len() < limit {
+                    entries.push(json!(entry));
+                }
+                total += 1;
             }
-            total += 1;
         })?;
         // Input rule count can differ from the number of encoded IP ranges.
         let next = offset.saturating_add(entries.len());

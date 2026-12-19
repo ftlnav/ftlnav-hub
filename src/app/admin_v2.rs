@@ -1,0 +1,1907 @@
+//! Local Admin API v2 adapter for Hub. Reuses authoritative Hub domain
+//! services (`App`, `Accounts`, `Federation`, `policy`, `rules`) without
+//! duplicating validation or persistence logic.
+use super::{App, Command, public_subscription, require_group_probe};
+use crate::{
+    federation,
+    policy::{self, GroupSpec, Override, PolicyName},
+    rules,
+    subscriptions::{self, Phase, ProfileEdit, Scope},
+};
+use ftlnav_ops::{
+    local_admin as v1,
+    local_admin_v2::{
+        self as v2, Action, CapabilitiesResult, ErrorBody, ErrorCode, IdParams, ListParams, Method,
+        PlanImpact, Product,
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::PathBuf,
+    time::UNIX_EPOCH,
+};
+use uuid::Uuid;
+
+pub(crate) type DeliveryItem = (String, Value, String);
+pub(crate) type SyncExecResult = Result<(Value, Option<DeliveryItem>), ErrorBody>;
+
+impl App {
+    pub(crate) fn instance_id_string(&self) -> String {
+        self.config.hub_id.to_string()
+    }
+
+    pub(crate) fn tls_cert_path(&self) -> PathBuf {
+        self.config.tls_cert.clone()
+    }
+
+    pub(crate) fn origin_host(&self) -> Option<String> {
+        reqwest::Url::parse(&self.config.origin)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_owned()))
+    }
+
+    /// Deterministic revision digest over authoritative Hub config, SQLite
+    /// state snapshot, and active rules manifest pointer. Any CLI/TUI or v2
+    /// write immediately advances this revision.
+    pub(crate) fn state_revision(&self) -> String {
+        let cfg = serde_json::to_vec(&self.config).unwrap_or_default();
+        let data = serde_json::to_vec(&self.data).unwrap_or_default();
+        let rules_ptr =
+            fs::read(self.database.root().join("rules/current.json")).unwrap_or_default();
+        v2::revision_hash(&[b"hub-v2", &cfg, &data, &rules_ptr])
+    }
+
+    pub(crate) fn v2_capabilities(&self) -> CapabilitiesResult {
+        CapabilitiesResult {
+            api_versions: vec![1, 2],
+            schema_version: v2::SCHEMA_VERSION,
+            product: Product::Hub,
+            instance_id: self.instance_id_string(),
+            name: self.config.name.clone(),
+            product_version: env!("CARGO_PKG_VERSION").into(),
+            read_methods: vec![
+                Method::Capabilities,
+                Method::Status,
+                Method::Snapshot,
+                Method::Health,
+                Method::DiagnosticsSummary,
+                Method::UsersList,
+                Method::UsersGet,
+                Method::DevicesList,
+                Method::DevicesGet,
+                Method::SubscriptionsList,
+                Method::SubscriptionsGet,
+                Method::RoutingPolicy,
+                Method::RoutingList,
+                Method::RulesCatalog,
+                Method::RulesSearch,
+                Method::RulesExplain,
+                Method::FederationPairs,
+                Method::FederationGrants,
+                Method::EndpointsList,
+                Method::EndpointsGet,
+                Method::CertificatesStatus,
+                Method::LifecycleStatus,
+                Method::OperationsGet,
+                Method::OperationsList,
+            ],
+            write_actions: Action::hub_supported().to_vec(),
+            controlled_cli_only: vec![
+                "init".into(),
+                "cert.setup".into(),
+                "cert.import".into(),
+                "backup.restore".into(),
+                "update".into(),
+            ],
+            permissions: vec!["read".into(), "write".into()],
+        }
+    }
+
+    pub(crate) fn v2_read_sync(&self, method: Method, params: &Value) -> Result<Value, ErrorBody> {
+        let now = federation::now();
+        match method {
+            Method::Capabilities => serde_json::to_value(self.v2_capabilities()).map_err(|_| {
+                ErrorBody::new(ErrorCode::Unavailable, "failed to encode capabilities")
+            }),
+            Method::Status | Method::Health => {
+                let rules_state = rules_summary(self.database.root());
+                let health = if rules_state["status"] == "ready" {
+                    "ready"
+                } else {
+                    "degraded"
+                };
+                Ok(json!({
+                    "service": "running",
+                    "product": "hub",
+                    "instance_id": self.config.hub_id,
+                    "name": self.config.name,
+                    "product_version": env!("CARGO_PKG_VERSION"),
+                    "origin": self.config.origin,
+                    "health": health,
+                    "default_policy": self.config.default_policy,
+                    "probe_configured": self.config.fallback_probe.is_some(),
+                    "counts": {
+                        "users": self.data.accounts.users.len(),
+                        "devices": self.data.accounts.devices.len(),
+                        "subscriptions": self.data.accounts.subscriptions.len(),
+                        "pairs": self.data.federation.list().len(),
+                        "endpoints": self.data.federation.catalog().len(),
+                    },
+                    "rules": rules_state,
+                    "resources": v1::Resources::observe(),
+                }))
+            }
+            Method::DiagnosticsSummary => {
+                let rules_state = rules_summary(self.database.root());
+                let pairs = self.data.federation.list();
+                let unconfirmed = pairs
+                    .iter()
+                    .filter(|p| {
+                        p.status.status == ftlnav_spec::PairState::Revoked
+                            && !p.revocation_confirmed
+                    })
+                    .count();
+                let active_grants = pairs
+                    .iter()
+                    .filter(|p| {
+                        p.grant
+                            .as_ref()
+                            .is_some_and(|g| g.enabled && g.expires_at > now)
+                    })
+                    .count();
+                Ok(json!({
+                    "product": "hub",
+                    "instance_id": self.config.hub_id,
+                    "configuration": "valid",
+                    "origin": self.config.origin,
+                    "probe_configured": self.config.fallback_probe.is_some(),
+                    "rules_status": rules_state["status"],
+                    "active_grants": active_grants,
+                    "pending_revocations": unconfirmed,
+                    "resources": v1::Resources::observe(),
+                }))
+            }
+            Method::UsersList => {
+                let query: ListParams = parse_params(params)?;
+                let needle = query.search.as_deref().map(str::to_ascii_lowercase);
+                let items: Vec<Value> = self
+                    .data
+                    .accounts
+                    .users
+                    .values()
+                    .filter(|u| {
+                        needle
+                            .as_deref()
+                            .is_none_or(|q| u.name.to_ascii_lowercase().contains(q))
+                    })
+                    .map(|u| {
+                        let device_count = self
+                            .data
+                            .accounts
+                            .devices
+                            .values()
+                            .filter(|d| d.user == u.id)
+                            .count();
+                        json!({
+                            "id": u.id,
+                            "name": u.name,
+                            "disabled": u.disabled,
+                            "deleting": u.deleting,
+                            "device_count": device_count,
+                        })
+                    })
+                    .collect();
+                let (page, next_cursor, total) = query.page(items)?;
+                Ok(json!({"items": page, "total": total, "next_cursor": next_cursor}))
+            }
+            Method::UsersGet => {
+                let p: IdParams = parse_params(params)?;
+                let id = parse_uuid(&p.id)?;
+                let user = self
+                    .data
+                    .accounts
+                    .users
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown user"))?;
+                let devices: Vec<Value> = self
+                    .data
+                    .accounts
+                    .devices
+                    .values()
+                    .filter(|d| d.user == id)
+                    .map(|d| {
+                        json!({
+                            "id": d.id,
+                            "user_id": d.user,
+                            "name": d.name,
+                            "disabled": d.disabled,
+                            "revoked": d.revoked,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "id": user.id,
+                    "name": user.name,
+                    "disabled": user.disabled,
+                    "deleting": user.deleting,
+                    "devices": devices,
+                }))
+            }
+            Method::DevicesList => {
+                let query: ListParams = parse_params(params)?;
+                let needle = query.search.as_deref().map(str::to_ascii_lowercase);
+                let items: Vec<Value> = self
+                    .data
+                    .accounts
+                    .devices
+                    .values()
+                    .filter(|d| {
+                        needle.as_deref().is_none_or(|q| {
+                            d.name.to_ascii_lowercase().contains(q)
+                                || self
+                                    .data
+                                    .accounts
+                                    .users
+                                    .get(&d.user)
+                                    .is_some_and(|u| u.name.to_ascii_lowercase().contains(q))
+                        })
+                    })
+                    .map(|d| {
+                        let user_name = self
+                            .data
+                            .accounts
+                            .users
+                            .get(&d.user)
+                            .map(|u| u.name.as_str())
+                            .unwrap_or("");
+                        json!({
+                            "id": d.id,
+                            "user_id": d.user,
+                            "user_name": user_name,
+                            "name": d.name,
+                            "disabled": d.disabled,
+                            "revoked": d.revoked,
+                            "enabled": self.data.accounts.device_enabled(d.id),
+                        })
+                    })
+                    .collect();
+                let (page, next_cursor, total) = query.page(items)?;
+                Ok(json!({"items": page, "total": total, "next_cursor": next_cursor}))
+            }
+            Method::DevicesGet => {
+                let p: IdParams = parse_params(params)?;
+                let id = parse_uuid(&p.id)?;
+                let d =
+                    self.data.accounts.devices.get(&id).ok_or_else(|| {
+                        ErrorBody::new(ErrorCode::NotFound, "unknown logical device")
+                    })?;
+                let user_name = self
+                    .data
+                    .accounts
+                    .users
+                    .get(&d.user)
+                    .map(|u| u.name.as_str())
+                    .unwrap_or("");
+                let subscriptions: Vec<Value> = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .values()
+                    .filter(|s| s.device == id)
+                    .map(|s| self.v2_subscription_view(s, now))
+                    .collect();
+                Ok(json!({
+                    "id": d.id,
+                    "user_id": d.user,
+                    "user_name": user_name,
+                    "name": d.name,
+                    "disabled": d.disabled,
+                    "revoked": d.revoked,
+                    "enabled": self.data.accounts.device_enabled(d.id),
+                    "subscriptions": subscriptions,
+                }))
+            }
+            Method::SubscriptionsList => {
+                let query: ListParams = parse_params(params)?;
+                let needle = query.search.as_deref().map(str::to_ascii_lowercase);
+                let items: Vec<Value> = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .values()
+                    .map(|s| self.v2_subscription_view(s, now))
+                    .filter(|item| {
+                        needle.as_deref().is_none_or(|q| {
+                            item["device_name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .contains(q)
+                                || item["user_name"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(q)
+                                || item["id"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(q)
+                        })
+                    })
+                    .collect();
+                let (page, next_cursor, total) = query.page(items)?;
+                Ok(json!({"items": page, "total": total, "next_cursor": next_cursor}))
+            }
+            Method::SubscriptionsGet => {
+                let p: IdParams = parse_params(params)?;
+                let id = parse_uuid(&p.id)?;
+                let sub =
+                    self.data.accounts.subscriptions.get(&id).ok_or_else(|| {
+                        ErrorBody::new(ErrorCode::NotFound, "unknown subscription")
+                    })?;
+                Ok(self.v2_subscription_view(sub, now))
+            }
+            Method::RoutingPolicy | Method::RoutingList => Ok(json!({
+                "default_policy": self.config.default_policy,
+                "fallback_probe_configured": self.config.fallback_probe.is_some(),
+                "policies": [
+                    {
+                        "id": "default-proxy",
+                        "match_target": "PROXY",
+                        "providers": ["private-domain", "private-ip"],
+                    },
+                    {
+                        "id": "default-direct",
+                        "match_target": "DIRECT",
+                        "providers": ["private-domain", "private-ip"],
+                    },
+                    {
+                        "id": "cn-whitelist-v1",
+                        "match_target": "PROXY",
+                        "providers": ["private-domain", "private-ip", "cn-domain", "cn-ip"],
+                    },
+                    {
+                        "id": "gfw-blacklist-v1",
+                        "match_target": "DIRECT",
+                        "providers": ["private-domain", "private-ip", "gfw-domain"],
+                    },
+                ],
+                "override_kinds": ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6"],
+                "override_actions": ["reject", "force_direct", "force_proxy"],
+                "canonical_priority_order": [
+                    "Custom overrides (DOMAIN > DOMAIN-SUFFIX > DOMAIN-KEYWORD > IP-CIDR/IP-CIDR6, action reject > force_direct > force_proxy)",
+                    "Policy rule-set providers (private-domain, private-ip, policy set)",
+                    "Policy default MATCH target"
+                ],
+                "default_change_retroactive": false,
+            })),
+            Method::FederationPairs => {
+                let query: ListParams = parse_params(params)?;
+                let items: Vec<Value> = self
+                    .data
+                    .federation
+                    .list()
+                    .into_iter()
+                    .map(|p| {
+                        json!({
+                            "pair_id": p.status.pair_id,
+                            "hub_id": p.status.hub_id,
+                            "outpost_id": p.status.outpost_id,
+                            "role": "hub",
+                            "status": p.status.status,
+                            "comparison_code": p.status.comparison_code,
+                            "desired_revision": p.desired_revision,
+                            "acknowledged_revision": p.acknowledged_revision,
+                            "last_seen": p.last_seen.and_then(v1::utc),
+                            "revocation_confirmed": p.revocation_confirmed,
+                            "grant": p.grant.as_ref().map(|g| json!({
+                                "grant_id": g.grant_id,
+                                "revision": g.revision,
+                                "enabled": g.enabled,
+                                "expires_at": v1::utc(g.expires_at),
+                                "expired": g.expires_at <= now,
+                                "max_authorizations": g.max_authorizations,
+                                "allowed_endpoint_ids": g.allowed_endpoint_ids,
+                            })),
+                        })
+                    })
+                    .collect();
+                let (page, next_cursor, total) = query.page(items)?;
+                Ok(json!({
+                    "items": page,
+                    "total": total,
+                    "next_cursor": next_cursor,
+                    "invitations": self.data.federation.invitations_summary(),
+                }))
+            }
+            Method::FederationGrants => {
+                let query: ListParams = parse_params(params)?;
+                let items: Vec<Value> = self
+                    .data
+                    .federation
+                    .list()
+                    .into_iter()
+                    .filter_map(|p| {
+                        let g = p.grant?;
+                        Some(json!({
+                            "grant_id": g.grant_id,
+                            "pair_id": p.status.pair_id,
+                            "outpost_id": p.status.outpost_id,
+                            "revision": g.revision,
+                            "enabled": g.enabled,
+                            "expires_at": v1::utc(g.expires_at),
+                            "expired": g.expires_at <= now,
+                            "max_authorizations": g.max_authorizations,
+                            "allowed_endpoint_ids": g.allowed_endpoint_ids,
+                            "authority": "remote_outpost_readonly",
+                        }))
+                    })
+                    .collect();
+                let (page, next_cursor, total) = query.page(items)?;
+                Ok(json!({"items": page, "total": total, "next_cursor": next_cursor}))
+            }
+            Method::EndpointsList => {
+                let query: ListParams = parse_params(params)?;
+                let items: Vec<Value> = self
+                    .data
+                    .federation
+                    .catalog()
+                    .into_iter()
+                    .map(|(pair_id, grant, ep)| {
+                        json!({
+                            "id": ep.endpoint_id,
+                            "pair_id": pair_id,
+                            "grant_id": grant.grant_id,
+                            "label": ep.display_name,
+                            "protocol": v1::wire_name(ep.parameters.protocol()),
+                            "host": ep.advertise_host,
+                            "port": ep.advertise_port,
+                            "enabled": ep.enabled,
+                            "health": v1::wire_name(ep.health),
+                            "authority": "observed_remote_catalog",
+                        })
+                    })
+                    .collect();
+                let (page, next_cursor, total) = query.page(items)?;
+                Ok(json!({"items": page, "total": total, "next_cursor": next_cursor}))
+            }
+            Method::EndpointsGet => {
+                let p: IdParams = parse_params(params)?;
+                let id = parse_uuid(&p.id)?;
+                let (pair_id, grant, ep) = self
+                    .data
+                    .federation
+                    .catalog()
+                    .into_iter()
+                    .find(|(_, _, e)| e.endpoint_id == id)
+                    .ok_or_else(|| {
+                        ErrorBody::new(ErrorCode::NotFound, "unknown authorized endpoint")
+                    })?;
+                Ok(json!({
+                    "id": ep.endpoint_id,
+                    "pair_id": pair_id,
+                    "grant_id": grant.grant_id,
+                    "label": ep.display_name,
+                    "protocol": v1::wire_name(ep.parameters.protocol()),
+                    "host": ep.advertise_host,
+                    "port": ep.advertise_port,
+                    "enabled": ep.enabled,
+                    "health": v1::wire_name(ep.health),
+                    "authority": "observed_remote_catalog",
+                }))
+            }
+            Method::CoresCatalog | Method::BeaconStatus => Err(ErrorBody::new(
+                ErrorCode::NotSupported,
+                "this method is only supported on Outpost instances",
+            )),
+            _ => Err(ErrorBody::new(
+                ErrorCode::NotSupported,
+                "method is handled asynchronously or unsupported",
+            )),
+        }
+    }
+
+    fn v2_subscription_view(&self, sub: &subscriptions::Subscription, now: i64) -> Value {
+        let raw = public_subscription(sub, &self.data.federation);
+        let device = self.data.accounts.devices.get(&sub.device);
+        let user = device.and_then(|d| self.data.accounts.users.get(&d.user));
+        let expires_at = match sub.expires_at {
+            i64::MAX => Value::Null,
+            ts => v1::utc(ts).map(Value::String).unwrap_or(Value::Null),
+        };
+        let overrides: Vec<String> = sub.overrides.iter().map(|o| o.render()).collect();
+        json!({
+            "id": sub.id,
+            "device_id": sub.device,
+            "device_name": device.map(|d| d.name.as_str()).unwrap_or(""),
+            "user_id": device.map(|d| d.user),
+            "user_name": user.map(|u| u.name.as_str()).unwrap_or(""),
+            "phase": sub.phase,
+            "policy": sub.policy,
+            "expires_at": expires_at,
+            "indefinite": sub.expires_at == i64::MAX,
+            "expired": sub.expires_at <= now,
+            "enabled": self.data.accounts.device_enabled(sub.device),
+            "url_digest_irreversible": true,
+            "new_authentication_revocation_confirmed": raw["new_authentication_revocation_confirmed"],
+            "overrides": overrides,
+            "scope": sub.scope,
+            "groups": sub.groups,
+            "bindings": raw["bindings"],
+            "binding_count": sub.bindings.iter().filter(|b| !b.retired).count(),
+        })
+    }
+
+    /// Side-effect-free validation and impact computation for every Hub v2 action.
+    pub(crate) fn v2_plan(
+        &self,
+        action: Action,
+        resource_id: Option<&str>,
+        payload: &Value,
+    ) -> Result<PlanImpact, ErrorBody> {
+        if !Action::hub_supported().contains(&action) {
+            return Err(ErrorBody::new(
+                ErrorCode::NotSupported,
+                "action is not supported on Hub",
+            ));
+        }
+        match action {
+            Action::UserCreate => {
+                let p: NamePayload = parse_params(payload)?;
+                let name = subscriptions::name(&p.name).map_err(validation_err)?;
+                if self.data.accounts.users.values().any(|u| u.name == name) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "user with this name already exists",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Create user '{name}'"),
+                    affected_objects: vec![format!("user:{name}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"name": name}),
+                    warnings: vec![],
+                })
+            }
+            Action::UserRename => {
+                let id = require_resource_uuid(resource_id)?;
+                let user = self
+                    .data
+                    .accounts
+                    .users
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown user"))?;
+                let p: NamePayload = parse_params(payload)?;
+                let next = subscriptions::name(&p.name).map_err(validation_err)?;
+                Ok(PlanImpact {
+                    summary: format!("Rename user '{}' to '{next}'", user.name),
+                    affected_objects: vec![format!("user:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"from": user.name, "to": next}),
+                    warnings: vec![],
+                })
+            }
+            Action::UserSetEnabled => {
+                let id = require_resource_uuid(resource_id)?;
+                let user = self
+                    .data
+                    .accounts
+                    .users
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown user"))?;
+                let p: EnabledPayload = parse_params(payload)?;
+                Ok(PlanImpact {
+                    summary: format!(
+                        "{} user '{}'",
+                        if p.enabled { "Enable" } else { "Disable" },
+                        user.name
+                    ),
+                    affected_objects: vec![format!("user:{id}")],
+                    affects_connections: !p.enabled,
+                    requires_restart: false,
+                    diff: json!({"disabled_from": user.disabled, "disabled_to": !p.enabled}),
+                    warnings: if !p.enabled {
+                        vec!["Disabling a user denies new subscriptions and proxy credentials for all of their devices.".into()]
+                    } else {
+                        vec![]
+                    },
+                })
+            }
+            Action::UserDelete => {
+                let id = require_resource_uuid(resource_id)?;
+                let user = self
+                    .data
+                    .accounts
+                    .users
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown user"))?;
+                Ok(PlanImpact {
+                    summary: format!("Delete user '{}' and revoke its devices", user.name),
+                    affected_objects: vec![format!("user:{id}")],
+                    affects_connections: true,
+                    requires_restart: false,
+                    diff: json!({"deleting": true}),
+                    warnings: vec![
+                        "Revocation denies new proxy connections; existing active streams may continue until closed.".into(),
+                        "If an Outpost is offline, deletion remains pending until revocation is confirmed.".into(),
+                    ],
+                })
+            }
+            Action::DeviceCreate => {
+                let p: DeviceCreatePayload = parse_params(payload)?;
+                let user_id = parse_uuid(&p.user_id)?;
+                let user = self
+                    .data
+                    .accounts
+                    .users
+                    .get(&user_id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown user"))?;
+                let name = subscriptions::name(&p.name).map_err(validation_err)?;
+                Ok(PlanImpact {
+                    summary: format!("Create device '{name}' under user '{}'", user.name),
+                    affected_objects: vec![format!("user:{user_id}"), format!("device:{name}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"user_id": user_id, "name": name}),
+                    warnings: vec![],
+                })
+            }
+            Action::DeviceRename => {
+                let id = require_resource_uuid(resource_id)?;
+                let dev = self
+                    .data
+                    .accounts
+                    .devices
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown logical device"))?;
+                let p: NamePayload = parse_params(payload)?;
+                let next = subscriptions::name(&p.name).map_err(validation_err)?;
+                Ok(PlanImpact {
+                    summary: format!("Rename device '{}' to '{next}'", dev.name),
+                    affected_objects: vec![format!("device:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"from": dev.name, "to": next}),
+                    warnings: vec![],
+                })
+            }
+            Action::DeviceSetEnabled => {
+                let id = require_resource_uuid(resource_id)?;
+                let dev = self
+                    .data
+                    .accounts
+                    .devices
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown logical device"))?;
+                let p: EnabledPayload = parse_params(payload)?;
+                Ok(PlanImpact {
+                    summary: format!(
+                        "{} device '{}'",
+                        if p.enabled { "Enable" } else { "Disable" },
+                        dev.name
+                    ),
+                    affected_objects: vec![format!("device:{id}")],
+                    affects_connections: !p.enabled,
+                    requires_restart: false,
+                    diff: json!({"disabled_from": dev.disabled, "disabled_to": !p.enabled}),
+                    warnings: vec![],
+                })
+            }
+            Action::DeviceRevoke => {
+                let id = require_resource_uuid(resource_id)?;
+                let dev = self
+                    .data
+                    .accounts
+                    .devices
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown logical device"))?;
+                let p: DeviceRevokePayload = parse_params(payload)?;
+                Ok(PlanImpact {
+                    summary: format!(
+                        "{} device '{}'",
+                        if p.delete { "Revoke and delete" } else { "Revoke" },
+                        dev.name
+                    ),
+                    affected_objects: vec![format!("device:{id}")],
+                    affects_connections: true,
+                    requires_restart: false,
+                    diff: json!({"revoked": true, "delete": p.delete}),
+                    warnings: vec![
+                        "New proxy authentication will be denied; existing active streams may persist until disconnected.".into(),
+                    ],
+                })
+            }
+            Action::SubscriptionOnboard => {
+                let p: OnboardPayload = parse_params(payload)?;
+                let profile = p.to_profile_edit()?;
+                require_group_probe(&self.config, &profile).map_err(validation_err)?;
+                let scope = profile
+                    .scope
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorBody::new(ErrorCode::ValidationFailed, "select at least one endpoint")
+                    })?;
+                validate_onboard_endpoints(self, scope)?;
+                if let Some(uid) = &p.user_id {
+                    let parsed = parse_uuid(uid)?;
+                    if !self.data.accounts.users.contains_key(&parsed) {
+                        return Err(ErrorBody::new(ErrorCode::NotFound, "unknown user"));
+                    }
+                } else if let Some(uname) = &p.user_name {
+                    let clean = subscriptions::name(uname).map_err(validation_err)?;
+                    if self.data.accounts.users.values().any(|u| u.name == clean) {
+                        return Err(ErrorBody::new(
+                            ErrorCode::ValidationFailed,
+                            "user already exists; select by ID",
+                        ));
+                    }
+                } else {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "provide user_id or user_name",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Onboard device with {} authorized endpoint(s)", scope.len()),
+                    affected_objects: vec!["subscription:new".into()],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({
+                        "policy": profile.policy.unwrap_or(self.config.default_policy),
+                        "endpoint_count": scope.len(),
+                        "indefinite": profile.expires_at.is_none_or(|v| v == i64::MAX),
+                    }),
+                    warnings: vec![
+                        "A one-time subscription URL will be issued through the protected delivery channel after commit.".into(),
+                    ],
+                })
+            }
+            Action::SubscriptionCreate => {
+                let p: SubCreatePayload = parse_params(payload)?;
+                let device_id = parse_uuid(&p.device_id)?;
+                if !self.data.accounts.devices.contains_key(&device_id) {
+                    return Err(ErrorBody::new(ErrorCode::NotFound, "unknown logical device"));
+                }
+                let profile = p.to_profile_edit()?;
+                require_group_probe(&self.config, &profile).map_err(validation_err)?;
+                Ok(PlanImpact {
+                    summary: format!("Create subscription for device {device_id}"),
+                    affected_objects: vec![format!("device:{device_id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({
+                        "policy": profile.policy.unwrap_or(self.config.default_policy),
+                        "scope_count": profile.scope.as_ref().map_or(0, Vec::len),
+                    }),
+                    warnings: vec![
+                        "A one-time subscription URL will be available once after commit.".into(),
+                    ],
+                })
+            }
+            Action::SubscriptionEdit => {
+                let id = require_resource_uuid(resource_id)?;
+                let sub = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown subscription"))?;
+                let p: ProfilePayload = parse_params(payload)?;
+                let profile = p.to_profile_edit()?;
+                require_group_probe(&self.config, &profile).map_err(validation_err)?;
+                let mut warnings = Vec::new();
+                if profile.scope.as_ref().is_some_and(Vec::is_empty) {
+                    warnings.push("Clearing endpoint scope removes all proxy nodes from this subscription.".into());
+                }
+                Ok(PlanImpact {
+                    summary: format!("Edit subscription {id}"),
+                    affected_objects: vec![format!("subscription:{id}")],
+                    affects_connections: profile.scope.is_some(),
+                    requires_restart: false,
+                    diff: json!({
+                        "policy_from": sub.policy,
+                        "policy_to": profile.policy.unwrap_or(sub.policy),
+                        "scope_changed": profile.scope.is_some(),
+                        "overrides_changed": profile.overrides.is_some(),
+                    }),
+                    warnings,
+                })
+            }
+            Action::SubscriptionTransition => {
+                let id = require_resource_uuid(resource_id)?;
+                let sub = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown subscription"))?;
+                let p: TransitionPayload = parse_params(payload)?;
+                if p.phase == Phase::Deleted && !sub.revocation_confirmed(&self.data.federation) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "proxy revocation is not yet confirmed by all Outposts",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Transition subscription {id} to {:?}", p.phase),
+                    affected_objects: vec![format!("subscription:{id}")],
+                    affects_connections: matches!(p.phase, Phase::Suspended | Phase::Revoked | Phase::Deleted),
+                    requires_restart: false,
+                    diff: json!({"phase_from": sub.phase, "phase_to": p.phase}),
+                    warnings: if matches!(p.phase, Phase::Revoked | Phase::Deleted) {
+                        vec![
+                            "Revocation blocks new proxy connections; existing active streams may continue until closed.".into(),
+                            "Offline Outposts converge revocation once contact resumes.".into(),
+                        ]
+                    } else {
+                        vec![]
+                    },
+                })
+            }
+            Action::SubscriptionRotateUrl => {
+                let id = require_resource_uuid(resource_id)?;
+                if !self.data.accounts.subscriptions.contains_key(&id) {
+                    return Err(ErrorBody::new(ErrorCode::NotFound, "unknown subscription"));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Rotate subscription download URL for {id}"),
+                    affected_objects: vec![format!("subscription:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"rotate_url": true, "rotate_proxy_credentials": false}),
+                    warnings: vec![
+                        "The previous subscription URL will stop refreshing immediately. Proxy credentials remain unchanged.".into(),
+                    ],
+                })
+            }
+            Action::SubscriptionRotateCredentials => {
+                let id = require_resource_uuid(resource_id)?;
+                if !self.data.accounts.subscriptions.contains_key(&id) {
+                    return Err(ErrorBody::new(ErrorCode::NotFound, "unknown subscription"));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Rotate proxy credentials for subscription {id}"),
+                    affected_objects: vec![format!("subscription:{id}")],
+                    affects_connections: true,
+                    requires_restart: false,
+                    diff: json!({"rotate_proxy_credentials": true, "rotate_url": false}),
+                    warnings: vec![
+                        "Old proxy credentials will be rejected for new connections; clients must refresh their subscription.".into(),
+                    ],
+                })
+            }
+            Action::SubscriptionExport => {
+                let id = require_resource_uuid(resource_id)?;
+                if !self.data.accounts.subscriptions.contains_key(&id) {
+                    return Err(ErrorBody::new(ErrorCode::NotFound, "unknown subscription"));
+                }
+                let p: ExportPayload = parse_params(payload)?;
+                if !p.url.starts_with(&self.config.origin) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "provided subscription URL belongs to another origin",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Verify holder URL and prepare static snapshot for {id}"),
+                    affected_objects: vec![format!("subscription:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"yaml": p.yaml, "rotates_secret": false}),
+                    warnings: vec![
+                        "Static YAML does not auto-refresh and contains proxy credentials; handle confidentially.".into(),
+                    ],
+                })
+            }
+            Action::RoutingSetDefault => {
+                let p: DefaultPolicyPayload = parse_params(payload)?;
+                let next: PolicyName = p.policy.parse().map_err(validation_err)?;
+                Ok(PlanImpact {
+                    summary: format!("Change default routing policy to {next}"),
+                    affected_objects: vec!["hub:default_policy".into()],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"from": self.config.default_policy, "to": next}),
+                    warnings: vec![
+                        "Changing the default policy applies only to new subscriptions; existing subscriptions are not modified.".into(),
+                    ],
+                })
+            }
+            Action::RulesRefresh => Ok(PlanImpact {
+                summary: "Refresh pinned MetaCubeX/meta-rules-dat five-set rule catalog".into(),
+                affected_objects: vec!["hub:rules".into()],
+                affects_connections: false,
+                requires_restart: false,
+                diff: json!({"source": rules::PINNED_SOURCE}),
+                warnings: vec![
+                    "Failed fetches or hash mismatches preserve the current last-good rule set.".into(),
+                ],
+            }),
+            Action::RulesStage => {
+                let p: RulesStagePayload = parse_params(payload)?;
+                let dir = PathBuf::from(&p.directory);
+                let manifest = PathBuf::from(&p.manifest);
+                if !dir.is_absolute() || !manifest.is_absolute() {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "directory and manifest must be absolute paths",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: "Stage and verify operator five-set rule candidate".into(),
+                    affected_objects: vec!["hub:rules".into()],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"operation": "stage"}),
+                    warnings: vec!["Staging validates all five hashes without activating them.".into()],
+                })
+            }
+            Action::RulesActivate => {
+                let p: RulesActivatePayload = parse_params(payload)?;
+                if p.id.trim().is_empty() {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "staged candidate ID is required",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Verify and activate staged rule candidate {}", p.id),
+                    affected_objects: vec!["hub:rules".into()],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"activate_id": p.id}),
+                    warnings: vec![],
+                })
+            }
+            Action::RulesRollback => {
+                let p: RulesRollbackPayload = parse_params(payload)?;
+                Ok(PlanImpact {
+                    summary: "Verify and roll back to the previous validated rule version".into(),
+                    affected_objects: vec!["hub:rules".into()],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"expected_id": p.expected_id}),
+                    warnings: vec![],
+                })
+            }
+            Action::FederationInvite => Ok(PlanImpact {
+                summary: "Issue a short-lived one-time federation invitation for an Outpost".into(),
+                affected_objects: vec!["hub:federation".into()],
+                affects_connections: false,
+                requires_restart: false,
+                diff: json!({"origin": self.config.origin}),
+                warnings: vec![
+                    "The invitation token is delivered once via protected delivery and expires automatically.".into(),
+                ],
+            }),
+            Action::FederationInviteCancel => {
+                let id = require_resource_uuid(resource_id)?;
+                Ok(PlanImpact {
+                    summary: format!("Cancel pending federation invitation {id}"),
+                    affected_objects: vec![format!("invitation:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"cancelled": true}),
+                    warnings: vec![],
+                })
+            }
+            Action::FederationApprove => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: ApprovePayload = parse_params(payload)?;
+                if p.code.trim().is_empty() {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "comparison code is required",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Approve federation pair {id} after verifying comparison code"),
+                    affected_objects: vec![format!("pair:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"pair_id": id, "approve": true}),
+                    warnings: vec![
+                        "Approval only confirms Hub-side pairing; the Outpost must independently grant endpoints.".into(),
+                    ],
+                })
+            }
+            Action::FederationRevokePair => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: RevokePairPayload = parse_params(payload)?;
+                Ok(PlanImpact {
+                    summary: format!("Revoke Hub-side federation pair {id}"),
+                    affected_objects: vec![format!("pair:{id}")],
+                    affects_connections: true,
+                    requires_restart: false,
+                    diff: json!({"pair_id": id, "immediate": p.immediate}),
+                    warnings: vec![
+                        "Revoking a pair removes all its endpoints from subscriptions; offline Outposts converge on next sync.".into(),
+                    ],
+                })
+            }
+            Action::CertificateRenew => Ok(PlanImpact {
+                summary: "Run managed ACME certificate renewal for Hub HTTPS listener".into(),
+                affected_objects: vec!["hub:certificate".into()],
+                affects_connections: false,
+                requires_restart: false,
+                diff: json!({"action": "renew"}),
+                warnings: vec![
+                    "External PEM certificates cannot be renewed automatically and remain untouched.".into(),
+                ],
+            }),
+            Action::CertificateSchedule => Ok(PlanImpact {
+                summary: "Install/enable user systemd renewal timer for Hub certificate".into(),
+                affected_objects: vec!["hub:certificate_timer".into()],
+                affects_connections: false,
+                requires_restart: false,
+                diff: json!({"action": "schedule"}),
+                warnings: vec![],
+            }),
+            Action::BackupCreate => Ok(PlanImpact {
+                summary: "Create sanitized settings-only backup inside Hub private backup directory".into(),
+                affected_objects: vec!["hub:backup".into()],
+                affects_connections: false,
+                requires_restart: false,
+                diff: json!({"includes_private_keys": false}),
+                warnings: vec![
+                    "Backup excludes TLS private keys, tokens, and federation secrets. Restore remains a controlled CLI workflow.".into(),
+                ],
+            }),
+            _ => Err(ErrorBody::new(
+                ErrorCode::NotSupported,
+                "action is not supported on Hub",
+            )),
+        }
+    }
+
+    /// Executes synchronous Hub mutations by calling `App::admin(Command::...)`.
+    pub(crate) fn v2_execute_sync(
+        &mut self,
+        action: Action,
+        resource_id: Option<&str>,
+        payload: &Value,
+    ) -> SyncExecResult {
+        match action {
+            Action::UserCreate => {
+                let p: NamePayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::UserAdd { name: p.name })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::UserRename => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: NamePayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::UserRename { id, name: p.name })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::UserSetEnabled => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: EnabledPayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::UserEnable {
+                        id,
+                        enabled: p.enabled,
+                    })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::UserDelete => {
+                let id = require_resource_uuid(resource_id)?;
+                let res = self.admin(Command::UserDelete { id }).map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::DeviceCreate => {
+                let p: DeviceCreatePayload = parse_params(payload)?;
+                let user = parse_uuid(&p.user_id)?;
+                let res = self
+                    .admin(Command::DeviceAdd { user, name: p.name })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::DeviceRename => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: NamePayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::DeviceRename { id, name: p.name })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::DeviceSetEnabled => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: EnabledPayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::DeviceEnable {
+                        id,
+                        enabled: p.enabled,
+                    })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::DeviceRevoke => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: DeviceRevokePayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::DeviceRevoke {
+                        id,
+                        delete: p.delete,
+                    })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::SubscriptionOnboard => {
+                let p: OnboardPayload = parse_params(payload)?;
+                let user = p.user_id.as_deref().map(parse_uuid).transpose()?;
+                let device = p.device_id.as_deref().map(parse_uuid).transpose()?;
+                let profile = p.to_profile_edit()?;
+                let raw = self
+                    .admin(Command::Onboard {
+                        user,
+                        user_name: p.user_name,
+                        device,
+                        device_name: p.device_name,
+                        profile,
+                    })
+                    .map_err(domain_err)?;
+                let url = raw["url"].as_str().unwrap_or_default().to_owned();
+                let summary = json!({
+                    "user_id": raw["user_id"],
+                    "device_id": raw["device_id"],
+                    "subscription_id": raw["subscription_id"],
+                    "url_delivery_ready": true,
+                });
+                let delivery = (
+                    "subscription_url".into(),
+                    json!({
+                        "subscription_id": raw["subscription_id"],
+                        "url": url,
+                    }),
+                    "One-time protected subscription link. Save now; stored digest is irreversible."
+                        .into(),
+                );
+                Ok((summary, Some(delivery)))
+            }
+            Action::SubscriptionCreate => {
+                let p: SubCreatePayload = parse_params(payload)?;
+                let device = parse_uuid(&p.device_id)?;
+                let profile = p.to_profile_edit()?;
+                let raw = self
+                    .admin(Command::SubCreate { device, profile })
+                    .map_err(domain_err)?;
+                let url = raw["url"].as_str().unwrap_or_default().to_owned();
+                let summary = json!({
+                    "subscription_id": raw["subscription_id"],
+                    "url_delivery_ready": true,
+                });
+                let delivery = (
+                    "subscription_url".into(),
+                    json!({
+                        "subscription_id": raw["subscription_id"],
+                        "url": url,
+                    }),
+                    "One-time protected subscription link. Save now; stored digest is irreversible."
+                        .into(),
+                );
+                Ok((summary, Some(delivery)))
+            }
+            Action::SubscriptionEdit => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: ProfilePayload = parse_params(payload)?;
+                let profile = p.to_profile_edit()?;
+                let res = self
+                    .admin(Command::SubEdit { id, profile })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::SubscriptionTransition => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: TransitionPayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::SubTransition { id, phase: p.phase })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::SubscriptionRotateUrl => {
+                let id = require_resource_uuid(resource_id)?;
+                let raw = self
+                    .admin(Command::SubRotateUrl { id })
+                    .map_err(domain_err)?;
+                let url = raw["url"].as_str().unwrap_or_default().to_owned();
+                let summary = json!({
+                    "subscription_id": raw["subscription_id"],
+                    "url_rotated": true,
+                    "proxy_credentials_rotated": false,
+                    "url_delivery_ready": true,
+                });
+                let delivery = (
+                    "subscription_url".into(),
+                    json!({
+                        "subscription_id": raw["subscription_id"],
+                        "url": url,
+                    }),
+                    "Rotated one-time subscription URL. Previous link is invalid; proxy credentials unchanged."
+                        .into(),
+                );
+                Ok((summary, Some(delivery)))
+            }
+            Action::SubscriptionRotateCredentials => {
+                let id = require_resource_uuid(resource_id)?;
+                let res = self
+                    .admin(Command::SubRotateCredentials { id })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::SubscriptionExport => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: ExportPayload = parse_params(payload)?;
+                let raw = self
+                    .admin(Command::ExportSubscription {
+                        id,
+                        url: p.url,
+                        yaml: p.yaml,
+                    })
+                    .map_err(domain_err)?;
+                let snapshot = raw
+                    .get("snapshot")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let summary = json!({
+                    "subscription_id": raw["subscription_id"],
+                    "published": raw["published"],
+                    "expected": raw["expected"],
+                    "ready": raw["ready"],
+                    "yaml_delivery_ready": snapshot.is_some(),
+                });
+                let delivery = snapshot.map(|yaml| {
+                    (
+                        "subscription_yaml".into(),
+                        json!({
+                            "subscription_id": raw["subscription_id"],
+                            "yaml": yaml,
+                        }),
+                        "One-time static YAML snapshot. Static files do not auto-refresh and include proxy credentials."
+                            .into(),
+                    )
+                });
+                Ok((summary, delivery))
+            }
+            Action::RoutingSetDefault => {
+                let p: DefaultPolicyPayload = parse_params(payload)?;
+                let policy: PolicyName = p.policy.parse().map_err(validation_err)?;
+                let res = self
+                    .admin(Command::SetPolicyDefault { policy })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::FederationInvite => {
+                let raw = self.admin(Command::Invite).map_err(domain_err)?;
+                let expires_utc = raw["expires_at"].as_i64().and_then(v1::utc);
+                let summary = json!({
+                    "invitation_id": raw["invitation_id"],
+                    "hub_id": raw["hub_id"],
+                    "origin": raw["origin"],
+                    "expires_at": expires_utc,
+                    "invitation_delivery_ready": true,
+                });
+                let delivery = (
+                    "federation_invitation".into(),
+                    json!({
+                        "invitation_id": raw["invitation_id"],
+                        "hub_id": raw["hub_id"],
+                        "origin": raw["origin"],
+                        "invitation": raw["invitation"],
+                        "expires_at": expires_utc,
+                    }),
+                    "One-time federation invitation token. Transfer confidentially to the target Outpost."
+                        .into(),
+                );
+                Ok((summary, Some(delivery)))
+            }
+            Action::FederationInviteCancel => {
+                let id = require_resource_uuid(resource_id)?;
+                let res = self
+                    .admin(Command::InviteCancel { id })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::FederationApprove => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: ApprovePayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::Approve { id, code: p.code })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::FederationRevokePair => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: RevokePairPayload = parse_params(payload)?;
+                let res = self
+                    .admin(Command::RevokePair {
+                        id,
+                        immediate: p.immediate,
+                    })
+                    .map_err(domain_err)?;
+                Ok((res, None))
+            }
+            Action::BackupCreate => {
+                let backup = self.backup();
+                let bytes = serde_json::to_vec_pretty(&backup)
+                    .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode backup failed"))?;
+                let sha256 = hex::encode(Sha256::digest(&bytes));
+                let dir = self.database.root().join("backups");
+                if !dir.exists() {
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&dir)
+                        .map_err(|_| {
+                            ErrorBody::new(ErrorCode::Unavailable, "create backup directory failed")
+                        })?;
+                }
+                let filename = format!("hub-settings-{}.json", &sha256[..12]);
+                let target = dir.join(&filename);
+                if !target.exists() {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&target)
+                        .map_err(|_| {
+                            ErrorBody::new(ErrorCode::Unavailable, "write backup file failed")
+                        })?;
+                    file.write_all(&bytes)
+                        .and_then(|_| file.sync_all())
+                        .map_err(|_| {
+                            ErrorBody::new(ErrorCode::Unavailable, "flush backup file failed")
+                        })?;
+                }
+                Ok((
+                    json!({
+                        "filename": filename,
+                        "bytes": bytes.len(),
+                        "sha256": sha256,
+                        "format": backup.format,
+                        "includes_private_keys": false,
+                        "restore_entry": "ftlnav-hub backup restore <FILE>",
+                    }),
+                    None,
+                ))
+            }
+            _ => Err(ErrorBody::new(
+                ErrorCode::NotSupported,
+                "action is handled asynchronously or unsupported on Hub",
+            )),
+        }
+    }
+}
+
+fn rules_summary(root: &std::path::Path) -> Value {
+    match rules::current(root) {
+        Ok(Some(version)) => {
+            let updated_at = root
+                .join("rules/current.json")
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .and_then(v1::utc);
+            json!({
+                "status": "ready",
+                "id": version.id,
+                "source": version.source,
+                "updated_at": updated_at,
+                "rule_count": version.files.len(),
+                "files": version.files,
+            })
+        }
+        Ok(None) => json!({
+            "status": "empty",
+            "id": Value::Null,
+            "source": Value::Null,
+            "updated_at": Value::Null,
+            "rule_count": 0,
+            "files": [],
+        }),
+        Err(_) => json!({
+            "status": "unavailable",
+            "id": Value::Null,
+            "source": Value::Null,
+            "updated_at": Value::Null,
+            "rule_count": 0,
+            "files": [],
+        }),
+    }
+}
+
+fn validate_onboard_endpoints(app: &App, selected: &[Scope]) -> Result<(), ErrorBody> {
+    let available: std::collections::BTreeSet<Scope> = app
+        .data
+        .federation
+        .catalog()
+        .into_iter()
+        .filter(|(_, _, ep)| ep.enabled && ep.health == ftlnav_spec::EndpointHealth::Ready)
+        .map(|(pair, _, ep)| Scope {
+            pair,
+            endpoint: ep.endpoint_id,
+        })
+        .collect();
+    let unique: std::collections::BTreeSet<Scope> = selected.iter().copied().collect();
+    if unique.len() != selected.len() || !selected.iter().all(|s| available.contains(s)) {
+        return Err(ErrorBody::new(
+            ErrorCode::ValidationFailed,
+            "select distinct, currently ready, authorized endpoints",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_params<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T, ErrorBody> {
+    serde_json::from_value(value.clone())
+        .map_err(|e| ErrorBody::new(ErrorCode::ValidationFailed, e.to_string()))
+}
+
+pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, ErrorBody> {
+    Uuid::parse_str(value).map_err(|_| ErrorBody::new(ErrorCode::ValidationFailed, "invalid UUID"))
+}
+
+fn require_resource_uuid(resource_id: Option<&str>) -> Result<Uuid, ErrorBody> {
+    let raw = resource_id
+        .ok_or_else(|| ErrorBody::new(ErrorCode::ValidationFailed, "resource_id is required"))?;
+    parse_uuid(raw)
+}
+
+fn validation_err(err: anyhow::Error) -> ErrorBody {
+    ErrorBody::new(ErrorCode::ValidationFailed, err.to_string())
+}
+
+pub(crate) fn domain_err(err: anyhow::Error) -> ErrorBody {
+    let text = err.to_string();
+    let lower = text.to_ascii_lowercase();
+    let code = if lower.contains("unknown ") {
+        ErrorCode::NotFound
+    } else if lower.contains("not_supported") || lower.contains("unsupported") {
+        ErrorCode::NotSupported
+    } else {
+        ErrorCode::ValidationFailed
+    };
+    ErrorBody::new(code, text)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamePayload {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnabledPayload {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceCreatePayload {
+    user_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceRevokePayload {
+    #[serde(default)]
+    delete: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfilePayload {
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    overrides: Option<Vec<String>>,
+    #[serde(default)]
+    scope: Option<Vec<Scope>>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+    /// Null/omitted for indefinite when creating, or RFC3339/unix seconds.
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    indefinite: Option<bool>,
+}
+
+impl ProfilePayload {
+    fn to_profile_edit(&self) -> Result<ProfileEdit, ErrorBody> {
+        let policy = self
+            .policy
+            .as_deref()
+            .map(|p| p.parse::<PolicyName>().map_err(validation_err))
+            .transpose()?;
+        let overrides = self
+            .overrides
+            .as_ref()
+            .map(|items| {
+                let parsed: Vec<Override> = items
+                    .iter()
+                    .map(|raw| Override::parse(raw).map_err(validation_err))
+                    .collect::<Result<_, _>>()?;
+                policy::normalize_overrides(&parsed).map_err(validation_err)
+            })
+            .transpose()?;
+        let groups = self
+            .groups
+            .as_ref()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|raw| raw.parse::<GroupSpec>().map_err(validation_err))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let expires_at = if self.indefinite == Some(true) {
+            Some(i64::MAX)
+        } else {
+            self.expires_at
+        };
+        Ok(ProfileEdit {
+            policy,
+            overrides,
+            scope: self.scope.clone(),
+            groups,
+            expires_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnboardPayload {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    user_name: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    overrides: Option<Vec<String>>,
+    #[serde(default)]
+    scope: Option<Vec<Scope>>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    indefinite: Option<bool>,
+}
+
+impl OnboardPayload {
+    fn to_profile_edit(&self) -> Result<ProfileEdit, ErrorBody> {
+        ProfilePayload {
+            policy: self.policy.clone(),
+            overrides: self.overrides.clone(),
+            scope: self.scope.clone(),
+            groups: self.groups.clone(),
+            expires_at: self.expires_at,
+            indefinite: self.indefinite,
+        }
+        .to_profile_edit()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubCreatePayload {
+    device_id: String,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    overrides: Option<Vec<String>>,
+    #[serde(default)]
+    scope: Option<Vec<Scope>>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    indefinite: Option<bool>,
+}
+
+impl SubCreatePayload {
+    fn to_profile_edit(&self) -> Result<ProfileEdit, ErrorBody> {
+        ProfilePayload {
+            policy: self.policy.clone(),
+            overrides: self.overrides.clone(),
+            scope: self.scope.clone(),
+            groups: self.groups.clone(),
+            expires_at: self.expires_at,
+            indefinite: self.indefinite,
+        }
+        .to_profile_edit()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransitionPayload {
+    phase: Phase,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportPayload {
+    url: String,
+    #[serde(default = "default_true")]
+    yaml: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DefaultPolicyPayload {
+    policy: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RulesStagePayload {
+    pub directory: String,
+    pub manifest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RulesActivatePayload {
+    pub id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RulesRollbackPayload {
+    #[serde(default)]
+    pub expected_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovePayload {
+    code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokePairPayload {
+    #[serde(default)]
+    immediate: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use ftlnav_ops::local_admin_v2::{
+        CommitOutcome, CommitParams, CommitReady, DeliveryParams, OperationCoordinator,
+        OperationState, PlanParams,
+    };
+
+    fn test_app() -> (std::path::PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("ftlnav-hub-v2-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let config = Config {
+            hub_id: Uuid::new_v4(),
+            name: "test-hub".into(),
+            bind: "127.0.0.1:8443".parse().unwrap(),
+            origin: "https://hub.example.test:8443".into(),
+            tls_cert: dir.join("cert.pem"),
+            tls_key: dir.join("key.pem"),
+            tls_ca: None,
+            lease_secs: 600,
+            default_policy: PolicyName::CnWhitelistV1,
+            fallback_probe: None,
+        };
+        let app = App::open(&dir, config).unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn v2_plan_commit_cli_parity_conflict_and_onetime_delivery() {
+        let (dir, mut app) = test_app();
+        let mut coord = OperationCoordinator::open(&dir);
+        let now = v2::now_unix();
+
+        // Outpost-only methods/actions rejected on Hub.
+        assert_eq!(
+            app.v2_read_sync(Method::CoresCatalog, &json!({}))
+                .unwrap_err()
+                .code,
+            ErrorCode::NotSupported
+        );
+        assert_eq!(
+            app.v2_plan(Action::EndpointEdit, None, &json!({}))
+                .unwrap_err()
+                .code,
+            ErrorCode::NotSupported
+        );
+
+        // Plan & commit user creation.
+        let rev0 = app.state_revision();
+        let p = PlanParams {
+            actor_id: "op".into(),
+            session_id: "s1".into(),
+            action: Action::UserCreate,
+            resource_id: None,
+            if_revision: Some(rev0.clone()),
+            if_digest: None,
+            idempotency_key: "k-user-1".into(),
+            payload: json!({"name": "alice"}),
+        };
+        let impact = app.v2_plan(p.action, None, &p.payload).unwrap();
+        let plan = coord.create_plan(&p, &rev0, None, impact, now).unwrap();
+
+        // Simulate concurrent CLI mutation before commit -> revision_conflict!
+        app.admin(Command::UserAdd {
+            name: "cli-bob".into(),
+        })
+        .unwrap();
+        let rev_cli = app.state_revision();
+        assert_ne!(rev0, rev_cli);
+        let commit = CommitParams {
+            actor_id: "op".into(),
+            session_id: "s1".into(),
+            plan_id: plan.plan_id.clone(),
+            idempotency_key: "k-user-1".into(),
+            expected_revision: Some(rev0),
+            expected_digest: None,
+            confirm: true,
+        };
+        assert_eq!(
+            coord
+                .prepare_commit(&commit, &rev_cli, None, now)
+                .unwrap_err()
+                .code,
+            ErrorCode::RevisionConflict
+        );
+
+        // Re-plan against current revision and commit cleanly.
+        let p2 = PlanParams {
+            if_revision: Some(rev_cli.clone()),
+            idempotency_key: "k-user-2".into(),
+            ..p
+        };
+        let impact2 = app.v2_plan(p2.action, None, &p2.payload).unwrap();
+        let plan2 = coord
+            .create_plan(&p2, &rev_cli, None, impact2, now)
+            .unwrap();
+        let commit2 = CommitParams {
+            actor_id: "op".into(),
+            session_id: "s1".into(),
+            plan_id: plan2.plan_id,
+            idempotency_key: "k-user-2".into(),
+            expected_revision: Some(rev_cli),
+            expected_digest: None,
+            confirm: true,
+        };
+        let CommitReady::Execute(ticket) = coord
+            .prepare_commit(&commit2, &app.state_revision(), None, now)
+            .unwrap()
+        else {
+            panic!("expected execute");
+        };
+        let (summary, delivery) = app
+            .v2_execute_sync(
+                ticket.action,
+                ticket.resource_id.as_deref(),
+                &ticket.payload,
+            )
+            .unwrap();
+        assert!(delivery.is_none());
+        let rec = coord
+            .record_outcome(
+                &ticket,
+                CommitOutcome {
+                    state: OperationState::Succeeded,
+                    revision_after: app.state_revision(),
+                    summary: Some(summary),
+                    error: None,
+                    delivery: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(rec.state, OperationState::Succeeded);
+
+        // CLI UserList and v2 UsersList see the exact same 2 users!
+        let v2_users = app.v2_read_sync(Method::UsersList, &json!({})).unwrap();
+        assert_eq!(v2_users["total"], 2);
+        let cli_users = app.admin(Command::UserList).unwrap();
+        assert_eq!(cli_users["users"].as_object().unwrap().len(), 2);
+
+        // Federation invite uses one-time delivery and never leaks secret in summary or journal.
+        let rev_inv = app.state_revision();
+        let pinv = PlanParams {
+            actor_id: "op".into(),
+            session_id: "s1".into(),
+            action: Action::FederationInvite,
+            resource_id: None,
+            if_revision: Some(rev_inv.clone()),
+            if_digest: None,
+            idempotency_key: "k-inv-1".into(),
+            payload: json!({}),
+        };
+        let inv_impact = app.v2_plan(pinv.action, None, &pinv.payload).unwrap();
+        let inv_plan = coord
+            .create_plan(&pinv, &rev_inv, None, inv_impact, now)
+            .unwrap();
+        let inv_commit = CommitParams {
+            actor_id: "op".into(),
+            session_id: "s1".into(),
+            plan_id: inv_plan.plan_id,
+            idempotency_key: "k-inv-1".into(),
+            expected_revision: Some(rev_inv),
+            expected_digest: None,
+            confirm: true,
+        };
+        let CommitReady::Execute(inv_ticket) = coord
+            .prepare_commit(&inv_commit, &app.state_revision(), None, now)
+            .unwrap()
+        else {
+            panic!("expected execute");
+        };
+        let (inv_summary, inv_delivery) = app
+            .v2_execute_sync(inv_ticket.action, None, &inv_ticket.payload)
+            .unwrap();
+        assert!(inv_summary.get("invitation").is_none());
+        let inv_rec = coord
+            .record_outcome(
+                &inv_ticket,
+                CommitOutcome {
+                    state: OperationState::Succeeded,
+                    revision_after: app.state_revision(),
+                    summary: Some(inv_summary),
+                    error: None,
+                    delivery: inv_delivery,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(inv_rec.has_delivery);
+        let delivered = coord
+            .consume_delivery(
+                &DeliveryParams {
+                    actor_id: "op".into(),
+                    session_id: "s1".into(),
+                    operation_id: inv_rec.operation_id.clone(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(delivered.kind, "federation_invitation");
+        assert!(delivered.content["invitation"].as_str().unwrap().len() == 64);
+        let journal = std::fs::read_to_string(dir.join("v2-operations.json")).unwrap();
+        assert!(!journal.contains(delivered.content["invitation"].as_str().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
