@@ -59,6 +59,7 @@ struct Shared {
     root: PathBuf,
     app: Mutex<App>,
     coordinator: Mutex<v2::OperationCoordinator>,
+    commit_lock: Mutex<()>,
     rules_write: Mutex<()>,
     public_requests: Semaphore,
 }
@@ -111,6 +112,7 @@ pub async fn run(root: &Path) -> Result<()> {
         root: root.to_owned(),
         app: Mutex::new(app),
         coordinator: Mutex::new(v2::OperationCoordinator::open(root)),
+        commit_lock: Mutex::new(()),
         rules_write: Mutex::new(()),
         public_requests: Semaphore::new(64),
     });
@@ -592,8 +594,15 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode plan failed"))
         }
         Method::OperationsCommit => {
+            // Serialize concurrent v2 commits cleanly across both sync and async paths.
+            let _commit_guard = shared.commit_lock.lock().await;
             let p: CommitParams = parse_params(&request.params)?;
-            let current_rev = shared.app.lock().await.state_revision();
+            // Strict lock order: commit_lock -> app -> coordinator.
+            // Keep `app` locked across revision validation, durable write-ahead
+            // `running` intent persistence, and synchronous SQLite execution so no
+            // concurrent CLI mutation or second commit can slip in between.
+            let mut app = shared.app.lock().await;
+            let current_rev = app.state_revision();
             let ticket = {
                 let mut coord = shared.coordinator.lock().await;
                 match coord.prepare_commit(&p, &current_rev, None, v2::now_unix())? {
@@ -605,105 +614,168 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     CommitReady::Execute(ticket) => ticket,
                 }
             };
-            let exec = match ticket.action {
-                Action::RulesRefresh => {
-                    let _writer = shared.rules_write.try_lock().map_err(|_| {
-                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
-                    })?;
-                    timeout(RULE_WRITE_TIMEOUT, rules::refresh(&shared.root))
-                        .await
-                        .map_err(|_| ErrorBody::new(ErrorCode::Timeout, "rule refresh timed out"))?
-                        .map_err(domain_err)
-                        .and_then(|v| {
-                            serde_json::to_value(v).map(|val| (val, None)).map_err(|_| {
-                                ErrorBody::new(ErrorCode::Unavailable, "encode rules failed")
-                            })
-                        })
-                }
-                Action::RulesStage => {
-                    let sp: RulesStagePayload = parse_params(&ticket.payload)?;
-                    let _writer = shared.rules_write.try_lock().map_err(|_| {
-                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
-                    })?;
-                    timeout(
-                        RULE_WRITE_TIMEOUT,
-                        rules::stage(
-                            &shared.root,
-                            Path::new(&sp.directory),
-                            Path::new(&sp.manifest),
-                        ),
-                    )
-                    .await
-                    .map_err(|_| ErrorBody::new(ErrorCode::Timeout, "rule staging timed out"))?
-                    .map(|val| (val, None))
-                    .map_err(domain_err)
-                }
-                Action::RulesActivate => {
-                    let ap: RulesActivatePayload = parse_params(&ticket.payload)?;
-                    let _writer = shared.rules_write.try_lock().map_err(|_| {
-                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
-                    })?;
-                    timeout(RULE_WRITE_TIMEOUT, rules::activate(&shared.root, &ap.id))
-                        .await
-                        .map_err(|_| {
-                            ErrorBody::new(ErrorCode::Timeout, "rule activation timed out")
-                        })?
-                        .map(|val| (val, None))
-                        .map_err(domain_err)
-                }
-                Action::RulesRollback => {
-                    let rp: RulesRollbackPayload = parse_params(&ticket.payload)?;
-                    let _writer = shared.rules_write.try_lock().map_err(|_| {
-                        ErrorBody::new(ErrorCode::RateLimited, "another rule operation is running")
-                    })?;
-                    timeout(
-                        RULE_WRITE_TIMEOUT,
-                        rules::rollback(&shared.root, rp.expected_id),
-                    )
-                    .await
-                    .map_err(|_| ErrorBody::new(ErrorCode::Timeout, "rule rollback timed out"))?
-                    .map(|val| (val, None))
-                    .map_err(domain_err)
-                }
-                Action::CertificateRenew => {
-                    let host = shared.app.lock().await.origin_host();
-                    let layout = ftlnav_ops::instance::Layout::resolve(
-                        ftlnav_ops::instance::Product::Hub,
-                        None,
-                        Some(shared.root.clone()),
-                    )
-                    .map_err(domain_err)?;
-                    let certs = ftlnav_ops::certificate::Certificates::new(&layout);
-                    match certs.renew_for(true, host.as_deref()).await {
-                        Ok(Some(_)) => Ok((serde_json::json!({"renewed": true}), None)),
-                        Ok(None) => Err(ErrorBody::new(
+            let is_async = matches!(
+                ticket.action,
+                Action::RulesRefresh
+                    | Action::RulesStage
+                    | Action::RulesActivate
+                    | Action::RulesRollback
+                    | Action::CertificateRenew
+                    | Action::CertificateSchedule
+            );
+            if !is_async {
+                let exec = app.v2_execute_sync(
+                    ticket.action,
+                    ticket.resource_id.as_deref(),
+                    &ticket.payload,
+                );
+                let rev_after = app.state_revision();
+                let outcome = match exec {
+                    Ok((summary, delivery)) => CommitOutcome {
+                        state: OperationState::Succeeded,
+                        revision_after: rev_after,
+                        summary: Some(summary),
+                        error: None,
+                        delivery,
+                    },
+                    Err(err) => CommitOutcome {
+                        state: OperationState::Failed,
+                        revision_after: rev_after,
+                        summary: None,
+                        error: Some(err),
+                        delivery: None,
+                    },
+                };
+                let mut coord = shared.coordinator.lock().await;
+                let record = coord.record_outcome(&ticket, outcome, v2::now_unix())?;
+                return serde_json::to_value(record).map_err(|_| {
+                    ErrorBody::new(ErrorCode::Unavailable, "encode operation failed")
+                });
+            }
+            let origin_host = app.origin_host();
+            drop(app);
+            // Async I/O runs while `_commit_guard` remains held and write-ahead
+            // `running` intent is already durably on disk. Capture ALL errors
+            // inside the block so `record_outcome` always records final state.
+            let exec: Result<(Value, Option<crate::app::admin_v2::DeliveryItem>), ErrorBody> =
+                async {
+                    match ticket.action {
+                        Action::RulesRefresh => {
+                            let _writer = shared.rules_write.try_lock().map_err(|_| {
+                                ErrorBody::new(
+                                    ErrorCode::RateLimited,
+                                    "another rule operation is running",
+                                )
+                            })?;
+                            timeout(RULE_WRITE_TIMEOUT, rules::refresh(&shared.root))
+                                .await
+                                .map_err(|_| {
+                                    ErrorBody::new(ErrorCode::Timeout, "rule refresh timed out")
+                                })?
+                                .map_err(domain_err)
+                                .and_then(|v| {
+                                    serde_json::to_value(v).map(|val| (val, None)).map_err(|_| {
+                                        ErrorBody::new(
+                                            ErrorCode::Unavailable,
+                                            "encode rules failed",
+                                        )
+                                    })
+                                })
+                        }
+                        Action::RulesStage => {
+                            let sp: RulesStagePayload = parse_params(&ticket.payload)?;
+                            let _writer = shared.rules_write.try_lock().map_err(|_| {
+                                ErrorBody::new(
+                                    ErrorCode::RateLimited,
+                                    "another rule operation is running",
+                                )
+                            })?;
+                            timeout(
+                                RULE_WRITE_TIMEOUT,
+                                rules::stage(
+                                    &shared.root,
+                                    Path::new(&sp.directory),
+                                    Path::new(&sp.manifest),
+                                ),
+                            )
+                            .await
+                            .map_err(|_| {
+                                ErrorBody::new(ErrorCode::Timeout, "rule staging timed out")
+                            })?
+                            .map(|val| (val, None))
+                            .map_err(domain_err)
+                        }
+                        Action::RulesActivate => {
+                            let ap: RulesActivatePayload = parse_params(&ticket.payload)?;
+                            let _writer = shared.rules_write.try_lock().map_err(|_| {
+                                ErrorBody::new(
+                                    ErrorCode::RateLimited,
+                                    "another rule operation is running",
+                                )
+                            })?;
+                            timeout(RULE_WRITE_TIMEOUT, rules::activate(&shared.root, &ap.id))
+                                .await
+                                .map_err(|_| {
+                                    ErrorBody::new(ErrorCode::Timeout, "rule activation timed out")
+                                })?
+                                .map(|val| (val, None))
+                                .map_err(domain_err)
+                        }
+                        Action::RulesRollback => {
+                            let rp: RulesRollbackPayload = parse_params(&ticket.payload)?;
+                            let _writer = shared.rules_write.try_lock().map_err(|_| {
+                                ErrorBody::new(
+                                    ErrorCode::RateLimited,
+                                    "another rule operation is running",
+                                )
+                            })?;
+                            timeout(
+                                RULE_WRITE_TIMEOUT,
+                                rules::rollback(&shared.root, rp.expected_id),
+                            )
+                            .await
+                            .map_err(|_| {
+                                ErrorBody::new(ErrorCode::Timeout, "rule rollback timed out")
+                            })?
+                            .map(|val| (val, None))
+                            .map_err(domain_err)
+                        }
+                        Action::CertificateRenew => {
+                            let layout = ftlnav_ops::instance::Layout::resolve(
+                                ftlnav_ops::instance::Product::Hub,
+                                None,
+                                Some(shared.root.clone()),
+                            )
+                            .map_err(domain_err)?;
+                            let certs = ftlnav_ops::certificate::Certificates::new(&layout);
+                            match certs.renew_for(true, origin_host.as_deref()).await {
+                                Ok(Some(_)) => Ok((serde_json::json!({"renewed": true}), None)),
+                                Ok(None) => Err(ErrorBody::new(
+                                    ErrorCode::NotSupported,
+                                    "certificate is externally managed and cannot be auto-renewed",
+                                )),
+                                Err(e) => Err(domain_err(e)),
+                            }
+                        }
+                        Action::CertificateSchedule => {
+                            let layout = ftlnav_ops::instance::Layout::resolve(
+                                ftlnav_ops::instance::Product::Hub,
+                                None,
+                                Some(shared.root.clone()),
+                            )
+                            .map_err(domain_err)?;
+                            let services = ftlnav_ops::lifecycle::Services::new(&layout)
+                                .map_err(domain_err)?;
+                            let timer = services.install_renewal().await.map_err(domain_err)?;
+                            Ok((serde_json::json!({"timer": timer}), None))
+                        }
+                        _ => Err(ErrorBody::new(
                             ErrorCode::NotSupported,
-                            "certificate is externally managed and cannot be auto-renewed",
+                            "unexpected async action",
                         )),
-                        Err(e) => Err(domain_err(e)),
                     }
                 }
-                Action::CertificateSchedule => {
-                    let layout = ftlnav_ops::instance::Layout::resolve(
-                        ftlnav_ops::instance::Product::Hub,
-                        None,
-                        Some(shared.root.clone()),
-                    )
-                    .map_err(domain_err)?;
-                    let services =
-                        ftlnav_ops::lifecycle::Services::new(&layout).map_err(domain_err)?;
-                    let timer = services.install_renewal().await.map_err(domain_err)?;
-                    Ok((serde_json::json!({"timer": timer}), None))
-                }
-                _ => {
-                    let mut app = shared.app.lock().await;
-                    app.v2_execute_sync(
-                        ticket.action,
-                        ticket.resource_id.as_deref(),
-                        &ticket.payload,
-                    )
-                }
-            };
+                .await;
             let rev_after = shared.app.lock().await.state_revision();
             let outcome = match exec {
                 Ok((summary, delivery)) => CommitOutcome {
@@ -712,6 +784,16 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     summary: Some(summary),
                     error: None,
                     delivery,
+                },
+                Err(err) if err.code == ErrorCode::Timeout => CommitOutcome {
+                    state: OperationState::OutcomeUnknown,
+                    revision_after: rev_after,
+                    summary: None,
+                    error: Some(ErrorBody::new(
+                        ErrorCode::OutcomeUnknown,
+                        "operation timed out after start; inspect live state before retrying",
+                    )),
+                    delivery: None,
                 },
                 Err(err) => CommitOutcome {
                     state: OperationState::Failed,
@@ -954,5 +1036,317 @@ mod conditional_tests {
             StatusCode::NOT_MODIFIED
         );
         assert_eq!(rule_response(&request, vec![2]).status(), StatusCode::OK);
+    }
+
+    fn make_test_shared(dir: &Path, config: Config) -> Arc<Shared> {
+        let app = App::open(dir, config).unwrap();
+        Arc::new(Shared {
+            root: dir.to_owned(),
+            app: Mutex::new(app),
+            coordinator: Mutex::new(v2::OperationCoordinator::open(dir)),
+            commit_lock: Mutex::new(()),
+            rules_write: Mutex::new(()),
+            public_requests: Semaphore::new(16),
+        })
+    }
+
+    fn make_test_config(dir: &Path) -> Config {
+        Config {
+            hub_id: Uuid::new_v4(),
+            name: "test-hub-service".into(),
+            bind: "127.0.0.1:8443".parse().unwrap(),
+            origin: "https://hub.example.test:8443".into(),
+            tls_cert: dir.join("cert.pem"),
+            tls_key: dir.join("key.pem"),
+            tls_ca: None,
+            lease_secs: 600,
+            default_policy: crate::policy::PolicyName::CnWhitelistV1,
+            fallback_probe: None,
+        }
+    }
+
+    fn v2_req(instance_id: &str, method: v2::Method, params: Value) -> v2::Request {
+        v2::Request {
+            request_id: format!("req-{}", Uuid::new_v4()),
+            version: v2::VERSION,
+            product: v2::Product::Hub,
+            instance_id: instance_id.to_owned(),
+            method,
+            params,
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_v2_concurrent_commits_serialize_and_never_duplicate_credentials() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("ftlnav-hub-conc-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let cfg = make_test_config(&dir);
+        let hub_id = cfg.hub_id.to_string();
+        let shared = make_test_shared(&dir, cfg);
+
+        // Plan a one-time federation invitation (issues a 256-bit invitation credential).
+        let rev0 = shared.app.lock().await.state_revision();
+        let plan_resp = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsPlan,
+                serde_json::json!({
+                    "actor_id": "op-conc",
+                    "session_id": "sess-conc",
+                    "action": "federation.invite",
+                    "if_revision": rev0,
+                    "idempotency_key": "idem-invite-conc",
+                    "payload": {}
+                }),
+            ),
+        )
+        .await;
+        let plan_id = plan_resp.result.unwrap()["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Fire two concurrent commits with the exact same plan_id & idempotency_key.
+        let commit_params = serde_json::json!({
+            "actor_id": "op-conc",
+            "session_id": "sess-conc",
+            "plan_id": plan_id,
+            "idempotency_key": "idem-invite-conc",
+            "expected_revision": rev0,
+            "confirm": true
+        });
+        let (r1, r2) = tokio::join!(
+            handle_v2(
+                &shared,
+                v2_req(&hub_id, v2::Method::OperationsCommit, commit_params.clone())
+            ),
+            handle_v2(
+                &shared,
+                v2_req(&hub_id, v2::Method::OperationsCommit, commit_params)
+            )
+        );
+        let op1 = r1.result.expect("first commit ok");
+        let op2 = r2.result.expect("second commit replays ok");
+        assert_eq!(op1["state"], "succeeded");
+        assert_eq!(op2["state"], "succeeded");
+        assert_eq!(op1["operation_id"], op2["operation_id"]);
+
+        // Exactly 1 federation invitation credential created — zero duplicate credentials!
+        let app = shared.app.lock().await;
+        let pairs_view = app
+            .v2_read_sync(v2::Method::FederationPairs, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(pairs_view["invitations"].as_array().unwrap().len(), 1);
+        drop(app);
+
+        // Two competing plans planned at the SAME revision commit concurrently:
+        // exactly one succeeds, the other MUST fail with `revision_conflict`!
+        let rev1 = shared.app.lock().await.state_revision();
+        let pa = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsPlan,
+                serde_json::json!({
+                    "actor_id": "op-conc",
+                    "session_id": "sess-conc",
+                    "action": "user.create",
+                    "if_revision": rev1,
+                    "idempotency_key": "idem-race-a",
+                    "payload": {"name": "race-a"}
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap()["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pb = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsPlan,
+                serde_json::json!({
+                    "actor_id": "op-conc",
+                    "session_id": "sess-conc",
+                    "action": "user.create",
+                    "if_revision": rev1,
+                    "idempotency_key": "idem-race-b",
+                    "payload": {"name": "race-b"}
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap()["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (ra, rb) = tokio::join!(
+            handle_v2(
+                &shared,
+                v2_req(
+                    &hub_id,
+                    v2::Method::OperationsCommit,
+                    serde_json::json!({
+                        "actor_id": "op-conc",
+                        "session_id": "sess-conc",
+                        "plan_id": pa,
+                        "idempotency_key": "idem-race-a",
+                        "expected_revision": rev1,
+                        "confirm": true
+                    })
+                )
+            ),
+            handle_v2(
+                &shared,
+                v2_req(
+                    &hub_id,
+                    v2::Method::OperationsCommit,
+                    serde_json::json!({
+                        "actor_id": "op-conc",
+                        "session_id": "sess-conc",
+                        "plan_id": pb,
+                        "idempotency_key": "idem-race-b",
+                        "expected_revision": rev1,
+                        "confirm": true
+                    })
+                )
+            )
+        );
+        let (ok_count, conflict_count) = [&ra, &rb].iter().fold((0, 0), |(ok, conf), resp| {
+            if resp.result.is_some() {
+                (ok + 1, conf)
+            } else if resp
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == v2::ErrorCode::RevisionConflict)
+            {
+                (ok, conf + 1)
+            } else {
+                (ok, conf)
+            }
+        });
+        assert_eq!(ok_count, 1);
+        assert_eq!(conflict_count, 1);
+        // Total users = 1 (exactly one of race-a / race-b).
+        assert_eq!(
+            shared
+                .app
+                .lock()
+                .await
+                .v2_read_sync(v2::Method::UsersList, &serde_json::json!({}))
+                .unwrap()["total"],
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hub_v2_mid_commit_crash_recovers_outcome_unknown_without_duplicate_credentials() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("ftlnav-hub-crash-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let cfg = make_test_config(&dir);
+        let hub_id = cfg.hub_id.to_string();
+
+        // Phase 1: Plan, persist write-ahead `running` intent, commit SQLite domain write,
+        // then drop process state WITHOUT calling `record_outcome` (simulated mid-commit crash).
+        let (plan_id, op_id, rev0) = {
+            let mut app = App::open(&dir, cfg.clone()).unwrap();
+            let mut coord = v2::OperationCoordinator::open(&dir);
+            let rev0 = app.state_revision();
+            let now = v2::now_unix();
+            let p = v2::PlanParams {
+                actor_id: "op-crash".into(),
+                session_id: "sess-crash".into(),
+                action: v2::Action::FederationInvite,
+                resource_id: None,
+                if_revision: Some(rev0.clone()),
+                if_digest: None,
+                idempotency_key: "idem-hub-crash-1".into(),
+                payload: serde_json::json!({}),
+            };
+            let impact = app.v2_plan(p.action, None, &p.payload).unwrap();
+            let plan = coord.create_plan(&p, &rev0, None, impact, now).unwrap();
+            let commit = v2::CommitParams {
+                actor_id: "op-crash".into(),
+                session_id: "sess-crash".into(),
+                plan_id: plan.plan_id.clone(),
+                idempotency_key: "idem-hub-crash-1".into(),
+                expected_revision: Some(rev0.clone()),
+                expected_digest: None,
+                confirm: true,
+            };
+            let v2::CommitReady::Execute(ticket) =
+                coord.prepare_commit(&commit, &rev0, None, now).unwrap()
+            else {
+                panic!("expected execute");
+            };
+            // Domain write succeeds in SQLite, then process dies before `record_outcome`!
+            let (_summary, delivery) = app
+                .v2_execute_sync(ticket.action, None, &ticket.payload)
+                .unwrap();
+            assert!(delivery.is_some());
+            (plan.plan_id, ticket.operation_id, rev0)
+        };
+
+        // Phase 2: Service restarts. Coordinator recovers `running` -> `outcome_unknown`.
+        let shared = make_test_shared(&dir, cfg);
+        let get_resp = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsGet,
+                serde_json::json!({"id": op_id}),
+            ),
+        )
+        .await;
+        let op = get_resp.result.expect("operation visible after crash");
+        assert_eq!(op["state"], "outcome_unknown");
+        assert_eq!(op["error"]["code"], "outcome_unknown");
+
+        // Retrying commit with same idempotency_key replays `outcome_unknown` and NEVER
+        // creates a second user, device, subscription, or credential set.
+        let retry_resp = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsCommit,
+                serde_json::json!({
+                    "actor_id": "op-crash",
+                    "session_id": "sess-crash",
+                    "plan_id": plan_id,
+                    "idempotency_key": "idem-hub-crash-1",
+                    "expected_revision": rev0,
+                    "confirm": true
+                }),
+            ),
+        )
+        .await;
+        let replayed = retry_resp.result.expect("idempotent replay");
+        assert_eq!(replayed["operation_id"], op_id);
+        assert_eq!(replayed["state"], "outcome_unknown");
+
+        let app = shared.app.lock().await;
+        let pairs_view = app
+            .v2_read_sync(v2::Method::FederationPairs, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(pairs_view["invitations"].as_array().unwrap().len(), 1);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
