@@ -69,7 +69,7 @@ enum LocalResponse {
 pub async fn call(root: &Path, command: Command) -> Result<Value> {
     store::check_directory(root)?;
     let operation_timeout = match command {
-        Command::RulesRefresh | Command::RulesImport { .. } => {
+        Command::RulesRefresh | Command::RulesImport { .. } | Command::RuleTask { .. } => {
             RULE_WRITE_TIMEOUT + LOCAL_OUTPUT_TIMEOUT
         }
         _ => Duration::from_secs(30),
@@ -153,7 +153,9 @@ async fn public_limits(
         fault(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited).into_response()
     };
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -227,13 +229,42 @@ async fn subscription(
 async fn rule(
     State(shared): State<Arc<Shared>>,
     path: Result<RoutePath<(String, String)>, PathRejection>,
+    headers: HeaderMap,
 ) -> ApiResult {
     let (secret, name) = parameter(path)?;
     let set = shared.app.lock().await.rule_authorized(&secret, &name)?;
     // Do not hold the state mutex while reading rule data. Recheck scope after the asynchronous read.
     let bytes = rules::read(&shared.root, set).await?;
     shared.app.lock().await.rule_authorized(&secret, &name)?;
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+    // No shared object store: the on-disk content was revalidated, and the
+    // subscription and its provider membership were checked a second time.
+    Ok(rule_response(&headers, bytes))
+}
+
+fn rule_response(headers: &HeaderMap, bytes: Vec<u8>) -> Response {
+    use sha2::{Digest, Sha256};
+    let tag = format!("\"{:x}\"", Sha256::digest(&bytes));
+    let matches = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|v| v == "*" || v.strip_prefix("W/").unwrap_or(v) == tag);
+    let mut response = if matches {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+    };
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&tag).expect("quoted hex"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache, must-revalidate"),
+    );
+    response
 }
 
 type ApiResult = Result<Response, ApiError>;
@@ -372,6 +403,20 @@ async fn snapshot(shared: &Shared, request: &api::Request) -> Result<Value, &'st
 
 async fn legacy_command(shared: &Shared, command: Command) -> Result<Value> {
     match command {
+        Command::RuleTask { task } => {
+            let _writer = shared
+                .rules_write
+                .try_lock()
+                .context("another rule operation is running")?;
+            let routing = if let crate::rule_tasks::Task::Explain { subscription, .. } = &task {
+                Some(shared.app.lock().await.routing(*subscription)?)
+            } else {
+                None
+            };
+            timeout(RULE_WRITE_TIMEOUT, task.execute(&shared.root, routing))
+                .await
+                .context("rule operation timed out")?
+        }
         Command::RulesRefresh => refresh_rules(shared, None).await,
         Command::RulesImport {
             directory,
@@ -536,5 +581,29 @@ impl AsyncWrite for BoundedTls {
         context: &mut TaskContext<'_>,
     ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+#[cfg(test)]
+mod conditional_tests {
+    use super::*;
+    #[test]
+    fn private_provider_revalidates_each_representation() {
+        let mut request = HeaderMap::new();
+        let reply = rule_response(&request, vec![1]);
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            reply.headers()[header::CACHE_CONTROL],
+            "private, no-cache, must-revalidate"
+        );
+        let value = reply.headers()[header::ETAG].to_str().unwrap();
+        request.insert(
+            header::IF_NONE_MATCH,
+            format!("\"old\", W/{value}").parse().unwrap(),
+        );
+        assert_eq!(
+            rule_response(&request, vec![1]).status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(rule_response(&request, vec![2]).status(), StatusCode::OK);
     }
 }

@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::Ipv6Addr,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -13,6 +13,10 @@ use reqwest::{Client, StatusCode, redirect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+pub mod query;
+mod update;
+pub use update::{activate, import_pinned, import_verified, inspect, refresh, rollback, stage};
 
 pub const MAX_COMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
@@ -78,8 +82,7 @@ struct Verified {
     bytes: Vec<u8>,
 }
 
-/// Fetch the exact release through a dedicated client that never follows redirects.
-pub async fn refresh(root: &Path) -> Result<RuleVersion> {
+async fn fetch_pinned() -> Result<Vec<Candidate>> {
     let client = Client::builder()
         .redirect(redirect::Policy::none())
         .https_only(true)
@@ -88,17 +91,7 @@ pub async fn refresh(root: &Path) -> Result<RuleVersion> {
         .build()?;
     let mut files = Vec::with_capacity(PINS.len());
     for pin in PINS {
-        let mut response = client
-            .get(format!("{SOURCE_URL}/{SOURCE_COMMIT}/{}", pin.path))
-            .send()
-            .await
-            .with_context(|| format!("retrieve {}", pin.set.as_str()))?;
-        ensure!(
-            response.status() == StatusCode::OK,
-            "rule source returned {} for {}",
-            response.status(),
-            pin.set.as_str()
-        );
+        let mut response = fetch(&client, &pin).await?;
         ensure!(
             response
                 .content_length()
@@ -122,64 +115,69 @@ pub async fn refresh(root: &Path) -> Result<RuleVersion> {
         download.finish();
         files.push((pin.set, pin.sha256.to_owned(), bytes));
     }
-    let root = root.to_path_buf();
-    let verify = ftlnav_ops::progress::Progress::stage(
-        "Verifying and publishing routing rules",
-        "校验并启用路由规则",
-    );
-    let result =
-        tokio::task::spawn_blocking(move || verify_and_publish(&root, PINNED_SOURCE, files))
-            .await??;
-    verify.finish();
-    Ok(result)
+    Ok(files)
 }
 
-pub async fn import_pinned(root: &Path, folder: &Path) -> Result<RuleVersion> {
-    let root = root.to_path_buf();
-    let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let files = load_folder(
-            &folder,
-            PINS.into_iter()
-                .map(|pin| (pin.set, pin.sha256.to_string())),
-        )?;
-        verify_and_publish(&root, PINNED_SOURCE, files)
-    })
-    .await?
-}
-
-/// Import files using an independently obtained, trusted digest manifest selected by the operator.
-/// The manifest is a JSON object keyed by all five names from the public specification.
-pub async fn import_verified(root: &Path, folder: &Path, manifest: &Path) -> Result<RuleVersion> {
-    let root = root.to_path_buf();
-    let folder = folder.to_path_buf();
-    let manifest = manifest.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let hashes: BTreeMap<String, String> =
-            serde_json::from_slice(&load(&manifest, MANIFEST_BYTES)?)
-                .context("decode operator rule digest manifest")?;
+// Retry a transient connect failure or unavailable origin once, never a redirect,
+// manifest mismatch or malformed body. The outer update deadline still applies.
+async fn fetch(client: &Client, pin: &Pin) -> Result<reqwest::Response> {
+    for attempt in 0..=1 {
+        let result = client
+            .get(format!("{SOURCE_URL}/{SOURCE_COMMIT}/{}", pin.path))
+            .send()
+            .await;
+        if attempt == 0
+            && match &result {
+                Err(error) => error.is_connect() || error.is_timeout(),
+                Ok(response) => matches!(
+                    response.status(),
+                    StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ),
+            }
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        let response = result.with_context(|| format!("retrieve {}", pin.set.as_str()))?;
         ensure!(
-            hashes.len() == RuleSet::ALL.len(),
-            "rule digest manifest must contain exactly five sets"
+            response.status() == StatusCode::OK,
+            "rule source returned {} for {}",
+            response.status(),
+            pin.set.as_str()
         );
-        let required = RuleSet::ALL
-            .into_iter()
-            .map(|set| {
-                let digest = hashes
-                    .get(set.as_str())
-                    .with_context(|| format!("missing digest for {}", set.as_str()))?;
-                ensure!(
-                    valid_hash(digest),
-                    "invalid SHA256 digest for {}",
-                    set.as_str()
-                );
-                Ok((set, digest.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let files = load_folder(&folder, required)?;
-        verify_and_publish(&root, OPERATOR_SOURCE, files)
-    })
-    .await?
+        return Ok(response);
+    }
+    anyhow::bail!("rule source retry limit reached")
+}
+
+fn load_operator(folder: &Path, manifest: &Path) -> Result<Vec<Candidate>> {
+    // Struct decoding also rejects duplicate JSON keys.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct Digests {
+        private_domain: String,
+        private_ip: String,
+        cn_domain: String,
+        cn_ip: String,
+        gfw_domain: String,
+    }
+    let hashes: Digests =
+        serde_json::from_slice(&read_regular(manifest, MANIFEST_BYTES, Access::Trusted)?)
+            .context("decode operator rule digest manifest")?;
+    let required = [
+        (RuleSet::PrivateDomain, hashes.private_domain),
+        (RuleSet::PrivateIp, hashes.private_ip),
+        (RuleSet::CnDomain, hashes.cn_domain),
+        (RuleSet::CnIp, hashes.cn_ip),
+        (RuleSet::GfwDomain, hashes.gfw_domain),
+    ];
+    ensure!(
+        required.iter().all(|(_, digest)| valid_hash(digest)),
+        "invalid SHA256 digest"
+    );
+    load_folder(folder, required)
 }
 
 type Candidate = (RuleSet, String, Vec<u8>);
@@ -198,8 +196,13 @@ fn load_folder(
 }
 
 pub fn current(root: &Path) -> Result<Option<RuleVersion>> {
-    let pointer = root.join("rules").join("current.json");
-    let data = match load(&pointer, MANIFEST_BYTES) {
+    let store = root.join("rules");
+    if !store.try_exists()? {
+        return Ok(None);
+    }
+    crate::store::check_directory(&store)?;
+    let pointer = store.join("current.json");
+    let data = match read_regular(&pointer, MANIFEST_BYTES, Access::Private) {
         Ok(data) => data,
         Err(err)
             if err
@@ -220,25 +223,28 @@ pub async fn read(root: &Path, set: RuleSet) -> Result<Vec<u8>> {
     let root = root.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let version = current(&root)?.context("no validated rule version is active")?;
-        let entry = version
-            .files
-            .iter()
-            .find(|file| file.set == set)
-            .context("rule set is not available")?;
-        let bytes = load(
-            &root
-                .join("rules")
-                .join(&version.id)
-                .join(rule_filename(set)),
-            MAX_COMPRESSED_BYTES,
-        )?;
-        ensure!(
-            bytes.len() == entry.bytes && sha256(&bytes) == entry.sha256,
-            "stored rule file failed integrity verification"
-        );
-        Ok(bytes)
+        verified_bytes(&root, &version, set)
     })
     .await?
+}
+
+pub(crate) fn verified_bytes(root: &Path, version: &RuleVersion, set: RuleSet) -> Result<Vec<u8>> {
+    validate_version(version)?;
+    let entry = version
+        .files
+        .iter()
+        .find(|file| file.set == set)
+        .context("rule set is not available")?;
+    let store = root.join("rules");
+    crate::store::check_directory(&store)?;
+    let dir = store.join(&version.id);
+    crate::store::check_directory(&dir)?;
+    let bytes = read_regular(&dir.join(rule_filename(set)), entry.bytes, Access::Private)?;
+    ensure!(
+        bytes.len() == entry.bytes && sha256(&bytes) == entry.sha256,
+        "stored rule file failed integrity verification"
+    );
+    Ok(bytes)
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -257,15 +263,44 @@ fn rule_filename(set: RuleSet) -> String {
 }
 
 fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let info = fs::symlink_metadata(path)?;
+    read_regular(path, limit, Access::Public)
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    Public,
+    Trusted,
+    Private,
+}
+
+fn read_regular(path: &Path, limit: usize, access: Access) -> Result<Vec<u8>> {
+    ensure!(
+        fs::symlink_metadata(path)?.is_file(),
+        "expected a regular rule file"
+    );
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let info = file.metadata()?;
     ensure!(
         info.is_file() && info.len() <= limit as u64,
         "not a bounded regular rule file"
     );
+    if !matches!(access, Access::Public) {
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let protected = match access {
+            Access::Private => info.uid() == uid && info.mode() & 0o077 == 0,
+            _ => (info.uid() == uid || info.uid() == 0) && info.mode() & 0o022 == 0,
+        };
+        ensure!(
+            protected && info.nlink() == 1,
+            "unsafe rule file owner, permissions or link count"
+        );
+    }
     let mut bytes = Vec::with_capacity(info.len() as usize);
-    File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= limit, "rule file exceeds size limit");
     Ok(bytes)
 }
@@ -297,14 +332,22 @@ fn validate_version(version: &RuleVersion) -> Result<()> {
         version.id == version_id(&version.files),
         "invalid rule version identity"
     );
+    ensure!(
+        version.source == OPERATOR_SOURCE
+            || (version.source == PINNED_SOURCE
+                && PINS
+                    .iter()
+                    .zip(&version.files)
+                    .all(|(pin, file)| pin.set == file.set && pin.sha256 == file.sha256)),
+        "invalid rule version source"
+    );
     Ok(())
 }
 
-fn verify_and_publish(
-    root: &Path,
+fn verify(
     source: &'static str,
     candidates: Vec<Candidate>,
-) -> Result<RuleVersion> {
+) -> Result<(RuleVersion, Vec<Verified>)> {
     let mut verified = Vec::new();
     for (set, expected, bytes) in candidates {
         ensure!(
@@ -329,8 +372,7 @@ fn verify_and_publish(
         files,
     };
     validate_version(&version)?;
-    publish(root, &version, &verified)?;
-    Ok(version)
+    Ok((version, verified))
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -351,7 +393,6 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
@@ -368,46 +409,14 @@ fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish(root: &Path, version: &RuleVersion, verified: &[Verified]) -> Result<()> {
+fn save_version(root: &Path, version: &RuleVersion, verified: &[Verified]) -> Result<()> {
     let store = root.join("rules");
-    match private_dir(&store) {
-        Ok(()) => {}
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
-        {
-            ensure!(
-                fs::symlink_metadata(&store)?.is_dir(),
-                "invalid rule cache directory"
-            );
-        }
-        Err(error) => return Err(error),
-    }
-    let lock_path = store.join("publish.lock");
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock = options.open(lock_path)?;
-    fs2::FileExt::lock_exclusive(&lock)?;
-
     let final_dir = store.join(&version.id);
     match fs::symlink_metadata(&final_dir) {
         Ok(info) => {
             ensure!(info.is_dir(), "invalid staged rule version directory");
             for file in &version.files {
-                let bytes = load(
-                    &final_dir.join(rule_filename(file.set)),
-                    MAX_COMPRESSED_BYTES,
-                )?;
-                ensure!(
-                    bytes.len() == file.bytes && sha256(&bytes) == file.sha256,
-                    "stored rule version differs from independently verified data"
-                );
+                verified_bytes(root, version, file.set)?;
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -416,17 +425,7 @@ fn publish(root: &Path, version: &RuleVersion, verified: &[Verified]) -> Result<
         Err(error) => return Err(error.into()),
     }
 
-    let temporary = store.join(format!(".current-{}.json", Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        write_new(&temporary, &serde_json::to_vec_pretty(version)?)?;
-        fs::rename(&temporary, store.join("current.json"))?;
-        sync_dir(&store)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    Ok(())
 }
 
 fn stage_version(store: &Path, final_dir: &Path, verified: &[Verified]) -> Result<()> {
@@ -514,6 +513,10 @@ fn validate_domain_shape(leaves: &[u8], bitmap: &[u8], label_count: usize) -> Re
 /// Validate the upstream MRS v1 container and payload shape under strict byte/window bounds.
 /// Actual rule interpretation belongs to the consuming Mihomo engine.
 fn validate_mrs(set: RuleSet, compressed: &[u8]) -> Result<()> {
+    decode_mrs(set, compressed).map(drop)
+}
+
+fn decode_mrs(set: RuleSet, compressed: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         !compressed.is_empty() && compressed.len() <= MAX_COMPRESSED_BYTES,
         "invalid compressed MRS size"
@@ -562,7 +565,7 @@ fn validate_mrs(set: RuleSet, compressed: &[u8]) -> Result<()> {
         validate_domain_shape(leaves, bitmap, labels.len())?;
     }
     ensure!(data.is_empty(), "unexpected trailing MRS data");
-    Ok(())
+    Ok(raw)
 }
 
 #[cfg(test)]

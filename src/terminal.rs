@@ -8,6 +8,7 @@ use terminal_ui_cliclack::Choice;
 pub(crate) enum MenuAction {
     Init,
     Status,
+    Onboard,
     Outpost,
     User,
     Sub,
@@ -24,6 +25,7 @@ pub(crate) fn main_menu() -> Result<Option<MenuAction>> {
         (MenuAction::Status, "Status", "查看状态"),
         (MenuAction::Init, "Set up Hub", "初始化 Hub"),
         (MenuAction::Outpost, "Outpost pairings", "Outpost 配对"),
+        (MenuAction::Onboard, "Connect a device", "接入新设备"),
         (MenuAction::User, "Users and devices", "用户和设备"),
         (MenuAction::Sub, "Subscriptions", "订阅"),
         (MenuAction::Policy, "Routing policies", "路由策略"),
