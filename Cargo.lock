@@ -553,7 +553,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=39e633a4abaef5302d7b96b107b84a6d6237c288#39e633a4abaef5302d7b96b107b84a6d6237c288"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=8437e074aaecee330b8cf8dfd99d1e27f724745c#8437e074aaecee330b8cf8dfd99d1e27f724745c"
 dependencies = [
  "anyhow",
  "axum",
@@ -1895,7 +1895,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
