@@ -17,6 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod admin_v2;
 mod snapshot;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
