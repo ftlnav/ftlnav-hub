@@ -629,6 +629,13 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     ticket.resource_id.as_deref(),
                     &ticket.payload,
                 );
+                #[cfg(feature = "test-crash-barrier")]
+                if let Ok(barrier_path) = std::env::var("FTLNAV_TEST_CRASH_BARRIER_FILE")
+                    && !barrier_path.is_empty()
+                {
+                    let _ = std::fs::write(&barrier_path, ticket.operation_id.as_bytes());
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                }
                 let rev_after = app.state_revision();
                 let outcome = match exec {
                     Ok((summary, delivery)) => CommitOutcome {
@@ -814,6 +821,23 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
             let delivered = coord.consume_delivery(&p, v2::now_unix())?;
             serde_json::to_value(delivered)
                 .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode delivery failed"))
+        }
+        Method::Status | Method::Health | Method::DiagnosticsSummary => {
+            let mut value = shared
+                .app
+                .lock()
+                .await
+                .v2_read_sync(request.method, &request.params)?;
+            let journal = shared.coordinator.lock().await.journal_status();
+            if let Some(obj) = value.as_object_mut() {
+                if journal.locked && obj.contains_key("health") {
+                    obj.insert("health".into(), serde_json::json!("degraded"));
+                }
+                if let Ok(jv) = serde_json::to_value(journal) {
+                    obj.insert("operation_journal".into(), jv);
+                }
+            }
+            Ok(value)
         }
         other => shared.app.lock().await.v2_read_sync(other, &request.params),
     }

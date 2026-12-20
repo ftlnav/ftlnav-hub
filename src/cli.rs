@@ -977,6 +977,7 @@ async fn initialize(
     let preview = json!({"hub_id":config.hub_id,"name":config.name,"bind":config.bind,"origin":config.origin,
         "lease_secs":config.lease_secs,"default_policy":config.default_policy});
     establish_locked(root, &config, None)?;
+    let _ = ftlnav_ops::local_admin_v2::OperationCoordinator::open(root);
     drop(lock);
     let rules = if refresh_rules {
         match crate::rules::refresh(root).await {
