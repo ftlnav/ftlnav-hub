@@ -519,10 +519,11 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-hub"
-version = "0.1.0-rc.10"
+version = "0.1.0-rc.11"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "clap",
  "fs2",
  "ftlnav-ops",
@@ -534,6 +535,7 @@ dependencies = [
  "png",
  "qrcode",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pki-types",
@@ -547,13 +549,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "uuid",
+ "zeroize",
  "zstd",
 ]
 
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6#b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=0ca0fe3fa729aa4a6af95affca9daae296d0f820#0ca0fe3fa729aa4a6af95affca9daae296d0f820"
 dependencies = [
  "anyhow",
  "axum",
@@ -583,7 +586,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-spec"
 version = "1.0.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6#b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=0ca0fe3fa729aa4a6af95affca9daae296d0f820#0ca0fe3fa729aa4a6af95affca9daae296d0f820"
 dependencies = [
  "serde",
  "uuid",

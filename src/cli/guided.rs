@@ -60,6 +60,12 @@ struct Record {
     #[serde(flatten)]
     profile: Draft,
     new_authentication_revocation_confirmed: bool,
+    #[serde(default = "default_external_holder")]
+    delivery_status: String,
+}
+
+fn default_external_holder() -> String {
+    "external_holder".into()
 }
 
 impl Record {
@@ -258,6 +264,165 @@ fn identity(directory: &Directory, owner: Option<&Identity>) -> Result<Option<Se
     }
 }
 
+/// Fast bilingual device-connection entrypoint (`ftlnav-hub connect`).
+/// Selecting a device with an existing active subscription immediately offers
+/// delivery (QR/URL/PNG/YAML or holder import); only missing devices proceed to onboarding.
+pub(super) async fn connect(root: &Path) -> Result<Option<Value>> {
+    let hub = Hub::load(root).await?;
+    let default = service::call(root, Command::PolicyDefault).await?;
+    let policy = serde_json::from_value(default["default_policy"].clone())?;
+    loop {
+        let Selected::Use(user) = picked!(identity(&hub.directory, None)) else {
+            return Ok(None);
+        };
+        while let Selected::Use(device) = picked!(identity(&hub.directory, Some(&user))) {
+            if let Some(record) = hub
+                .records
+                .iter()
+                .find(|r| Some(r.device) == device.id && r.live())
+            {
+                ui::info(&format!(
+                    "{}\n{} · {} ({})",
+                    hub.label,
+                    hub.directory.describe(record),
+                    tr("Delivery", "托管状态"),
+                    record.delivery_status
+                ));
+                if record.phase == Phase::Active {
+                    match delivery::existing(root, record.id, &record.delivery_status).await? {
+                        Some(val) => return Ok(Some(val)),
+                        None => match picked!(actions(root, &hub, record).await) {
+                            Outcome::Back => continue,
+                            Outcome::Done(value) => return Ok(Some(value)),
+                        },
+                    }
+                } else {
+                    match picked!(actions(root, &hub, record).await) {
+                        Outcome::Back => continue,
+                        Outcome::Done(value) => return Ok(Some(value)),
+                    }
+                }
+            }
+            let mut draft = Draft::new(policy);
+            if !picked!(draft.setup(&hub.catalog)) {
+                continue;
+            }
+            let subject = format!(
+                "{}\n{} · {}\n{} · {}",
+                hub.label,
+                tr("User", "用户"),
+                user.label(),
+                tr("Device", "设备"),
+                device.label()
+            );
+            loop {
+                if !picked!(draft.review(&hub, None)) {
+                    break;
+                }
+                let plan = picked!(delivery::plan());
+                ui::info(&subject);
+                draft.preview(&hub.catalog, None);
+                ui::info(&plan.description());
+                if !picked!(ui::confirm(tr(
+                    "Create this subscription and save delivery files?",
+                    "创建此订阅并保存交付文件？"
+                ))) {
+                    continue;
+                }
+                let (user, user_name) = user.parts();
+                let (device, device_name) = device.parts();
+                let command = Command::Onboard {
+                    user,
+                    user_name,
+                    device,
+                    device_name,
+                    profile: draft.patch(None),
+                };
+                return delivery::issue(root, command, plan).await.map(Some);
+            }
+        }
+    }
+}
+
+/// Resolves a subscription selector (UUID, unique device/user name, or interactive
+/// disambiguated picker) without ever silently guessing when names collide.
+pub(super) async fn resolve_subscription(
+    root: &Path,
+    selector: Option<&str>,
+    prompt: bool,
+) -> Result<Option<Uuid>> {
+    let hub = Hub::load(root).await?;
+    if hub.records.is_empty() {
+        anyhow::bail!("no subscriptions exist on this Hub");
+    }
+    if let Some(raw) = selector {
+        if let Ok(uuid) = Uuid::parse_str(raw.trim()) {
+            if hub.records.iter().any(|r| r.id == uuid) {
+                return Ok(Some(uuid));
+            }
+            anyhow::bail!("unknown subscription {uuid}");
+        }
+        let needle = raw.trim().to_ascii_lowercase();
+        let matches: Vec<(Uuid, String)> = hub
+            .records
+            .iter()
+            .filter_map(|r| {
+                let desc = hub.directory.describe(r);
+                let dev = hub.directory.devices.get(&r.device);
+                let usr = dev.and_then(|d| hub.directory.users.get(&d.user));
+                let hit = dev.is_some_and(|d| d.name.to_ascii_lowercase() == needle)
+                    || usr.is_some_and(|u| u.name.to_ascii_lowercase() == needle)
+                    || desc.to_ascii_lowercase().contains(&needle);
+                hit.then(|| (r.id, format!("{desc} · {}", r.delivery_status)))
+            })
+            .collect();
+        if matches.is_empty() {
+            anyhow::bail!("no subscription matched selector '{raw}'");
+        }
+        if matches.len() == 1 {
+            if prompt {
+                ui::info(&format!("{} · {}", hub.label, matches[0].1));
+            }
+            return Ok(Some(matches[0].0));
+        }
+        if !prompt {
+            let listing = matches
+                .iter()
+                .map(|(id, desc)| format!("{id} ({desc})"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            anyhow::bail!("ambiguous subscription selector '{raw}'; specify exact UUID: {listing}");
+        }
+        ui::info(tr(
+            "Multiple subscriptions matched; confirm the exact user, device, and UUID:",
+            "匹配到多个订阅，请核对所属用户、设备与 UUID 后选择：",
+        ));
+        return Ok(
+            match find(tr("Confirm subscription", "确认订阅对象"), &matches, None)? {
+                Some(Pick::Existing(id)) => Some(id),
+                _ => None,
+            },
+        );
+    }
+    if !prompt {
+        anyhow::bail!("specify a subscription UUID or unique name in non-interactive mode");
+    }
+    let rows: Vec<(Uuid, String)> = hub
+        .records
+        .iter()
+        .map(|r| {
+            (
+                r.id,
+                format!("{} · {}", hub.directory.describe(r), r.delivery_status),
+            )
+        })
+        .collect();
+    Ok(match find(tr("Subscriptions", "订阅"), &rows, None)? {
+        Some(Pick::Existing(id)) => Some(id),
+        _ => None,
+    })
+}
+
 pub(super) async fn onboard(root: &Path) -> Result<Option<Value>> {
     let hub = Hub::load(root).await?;
     let default = service::call(root, Command::PolicyDefault).await?;
@@ -432,8 +597,16 @@ async fn actions(root: &Path, hub: &Hub, record: &Record) -> Result<Option<Outco
                 ("edit", "Edit subscription", "编辑订阅"),
                 (
                     "deliver",
-                    "Deliver from a protected URL file",
-                    "从受保护的地址文件再次交付",
+                    if record.delivery_status == "managed" {
+                        "Deliver URL / QR / YAML (managed custody)"
+                    } else {
+                        "Deliver or import from protected URL file"
+                    },
+                    if record.delivery_status == "managed" {
+                        "交付链接 / 二维码 / YAML（受保护托管）"
+                    } else {
+                        "从私有链接文件导入或再次交付"
+                    },
                 ),
                 if record.phase == Phase::Active {
                     ("pause", "Pause", "暂停")
@@ -466,7 +639,7 @@ async fn actions(root: &Path, hub: &Hub, record: &Record) -> Result<Option<Outco
             "back" => return Ok(Some(Outcome::Back)),
             "status" => return status(root, id).await.map(|v| Some(Outcome::Done(v))),
             "deliver" => {
-                return delivery::existing(root, id)
+                return delivery::existing(root, id, &record.delivery_status)
                     .await
                     .map(|v| v.map(Outcome::Done));
             }

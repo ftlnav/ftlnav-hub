@@ -16,7 +16,7 @@ Run `ftlnav-hub sub list` in a terminal to inspect deadlines separately from acc
 - [Linux x86_64 installation and operations](docs/install.md)
 - [Shared federation v1 contract](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
-Start with `ftlnav-hub onboard`. See [device onboarding and routing](docs/install.md#device-onboarding-and-routing) for delivery, subscription editing and rule rollback.
+Start with `ftlnav-hub connect` (quick existing-device delivery or new-device onboarding), `ftlnav-hub sub qr` (terminal QR / PNG), or `ftlnav-hub onboard`. Both `digest-only` (default for upgraded instances) and optional `managed` (auto per-instance AES-256-GCM vault with lossless `sub import`) custody modes are supported. See [device onboarding and routing](docs/install.md#device-onboarding-and-routing) for delivery, subscription editing and rule rollback.
 
 ## License
 

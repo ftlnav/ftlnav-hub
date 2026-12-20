@@ -3,16 +3,18 @@
 //! duplicating validation or persistence logic.
 use super::{App, Command, public_subscription, require_group_probe};
 use crate::{
+    config::DeliveryMode,
     federation,
     policy::{self, GroupSpec, Override, PolicyName},
     rules,
     subscriptions::{self, Phase, ProfileEdit, Scope},
+    vault::VaultStatus,
 };
 use ftlnav_ops::{
     local_admin as v1,
     local_admin_v2::{
-        self as v2, Action, CapabilitiesResult, ErrorBody, ErrorCode, IdParams, ListParams, Method,
-        PlanImpact, Product,
+        self as v2, Action, CapabilitiesResult, DeliveryBinding, DeliveryCapabilities, ErrorBody,
+        ErrorCode, IdParams, ListParams, Method, PlanImpact, Product,
     },
 };
 use serde::Deserialize;
@@ -28,7 +30,8 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) type DeliveryItem = (String, Value, String);
-pub(crate) type SyncExecResult = Result<(Value, Option<DeliveryItem>), ErrorBody>;
+pub(crate) type SyncExecResult =
+    Result<(Value, Option<DeliveryItem>, Option<DeliveryBinding>), ErrorBody>;
 
 impl App {
     pub(crate) fn instance_id_string(&self) -> String {
@@ -101,9 +104,62 @@ impl App {
                 "cert.import".into(),
                 "backup.restore".into(),
                 "update".into(),
+                "sub.vault-rekey".into(),
             ],
             permissions: vec!["read".into(), "write".into()],
+            delivery: Some(DeliveryCapabilities {
+                api_version: 1,
+                default_mode: self.config.effective_delivery_mode().as_str().into(),
+                supported_modes: vec!["digest_only".into(), "managed".into()],
+                vault_status: self.vault.status().as_str().into(),
+                vault_error: self.vault.error().map(ToOwned::to_owned),
+                supports_reveal: true,
+                supports_import: true,
+                supports_mode_change: true,
+                supports_managed_export: true,
+            }),
         }
+    }
+
+    pub(crate) fn validate_delivery_binding(
+        &self,
+        binding: &DeliveryBinding,
+    ) -> Result<(), ErrorBody> {
+        if binding.instance_id != self.instance_id_string() {
+            return Err(ErrorBody::new(
+                ErrorCode::WrongInstance,
+                "delivery binding belongs to another Hub instance",
+            ));
+        }
+        let sub_id = parse_uuid(&binding.subscription_id)?;
+        let sub = self
+            .data
+            .accounts
+            .subscriptions
+            .get(&sub_id)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Forbidden, "subscription no longer exists"))?;
+        let now = federation::now();
+        if matches!(sub.phase, Phase::Revoked | Phase::Deleted) || sub.expires_at <= now {
+            return Err(ErrorBody::new(
+                ErrorCode::Forbidden,
+                "subscription was revoked or expired before delivery consumption",
+            ));
+        }
+        if sub.phase != Phase::Active || !self.data.accounts.device_enabled(sub.device) {
+            return Err(ErrorBody::new(
+                ErrorCode::Forbidden,
+                "subscription or device was paused or disabled before delivery consumption",
+            ));
+        }
+        if sub.url_generation != binding.url_generation
+            || hex::encode(sub.digest_bytes()) != binding.digest_hex
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::RevisionConflict,
+                "subscription URL rotated before delivery consumption",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn v2_read_sync(&self, method: Method, params: &Value) -> Result<Value, ErrorBody> {
@@ -114,7 +170,9 @@ impl App {
             }),
             Method::Status | Method::Health => {
                 let rules_state = rules_summary(self.database.root());
-                let health = if rules_state["status"] == "ready" {
+                let health = if rules_state["status"] == "ready"
+                    && self.vault.status() != VaultStatus::Unavailable
+                {
                     "ready"
                 } else {
                     "degraded"
@@ -129,6 +187,9 @@ impl App {
                     "health": health,
                     "default_policy": self.config.default_policy,
                     "probe_configured": self.config.fallback_probe.is_some(),
+                    "delivery_mode": self.config.effective_delivery_mode(),
+                    "vault_status": self.vault.status().as_str(),
+                    "vault_error": self.vault.error(),
                     "counts": {
                         "users": self.data.accounts.users.len(),
                         "devices": self.data.accounts.devices.len(),
@@ -164,6 +225,10 @@ impl App {
                     "configuration": "valid",
                     "origin": self.config.origin,
                     "probe_configured": self.config.fallback_probe.is_some(),
+                    "delivery_mode": self.config.effective_delivery_mode(),
+                    "vault_status": self.vault.status().as_str(),
+                    "vault_error": self.vault.error(),
+                    "delivery_audit": crate::vault::audit_summary(self.database.root()),
                     "rules_status": rules_state["status"],
                     "active_grants": active_grants,
                     "pending_revocations": unconfirmed,
@@ -513,6 +578,7 @@ impl App {
 
     fn v2_subscription_view(&self, sub: &subscriptions::Subscription, now: i64) -> Value {
         let raw = public_subscription(sub, &self.data.federation);
+        let meta = self.subscription_delivery_meta(sub, now);
         let device = self.data.accounts.devices.get(&sub.device);
         let user = device.and_then(|d| self.data.accounts.users.get(&d.user));
         let expires_at = match sub.expires_at {
@@ -532,6 +598,16 @@ impl App {
             "indefinite": sub.expires_at == i64::MAX,
             "expired": sub.expires_at <= now,
             "enabled": self.data.accounts.device_enabled(sub.device),
+            "url_generation": sub.url_generation,
+            "delivery_mode": sub.delivery_mode,
+            "delivery_status": meta.delivery_status,
+            "delivery_blocked_reason": meta.delivery_blocked_reason,
+            "can_reveal": meta.can_reveal,
+            "can_import": meta.can_import,
+            "publication_status": meta.publication_status,
+            "published_count": meta.published_count,
+            "expected_count": meta.expected_count,
+            "rules_ready": meta.rules_ready,
             "url_digest_irreversible": true,
             "new_authentication_revocation_confirmed": raw["new_authentication_revocation_confirmed"],
             "overrides": overrides,
@@ -885,14 +961,20 @@ impl App {
             }
             Action::SubscriptionExport => {
                 let id = require_resource_uuid(resource_id)?;
-                if !self.data.accounts.subscriptions.contains_key(&id) {
-                    return Err(ErrorBody::new(ErrorCode::NotFound, "unknown subscription"));
-                }
-                let p: ExportPayload = parse_params(payload)?;
-                if !p.url.starts_with(&self.config.origin) {
+                let sub = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown subscription"))?;
+                let p: ExportPayload = parse_secret_params(payload)?;
+                let token = self
+                    .strict_parse_subscription_url(&p.url)
+                    .map_err(|_| ErrorBody::new(ErrorCode::ValidationFailed, "invalid subscription URL or mismatched origin"))?;
+                if !sub.matches_token(&token) {
                     return Err(ErrorBody::new(
                         ErrorCode::ValidationFailed,
-                        "provided subscription URL belongs to another origin",
+                        "provided subscription URL does not match this subscription",
                     ));
                 }
                 Ok(PlanImpact {
@@ -905,6 +987,147 @@ impl App {
                         "Static YAML does not auto-refresh and contains proxy credentials; handle confidentially.".into(),
                     ],
                 })
+            }
+            Action::SubscriptionDeliveryImport => {
+                let id = require_resource_uuid(resource_id)?;
+                let sub = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&id)
+                    .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown subscription"))?;
+                if self.vault.status() == VaultStatus::Unavailable {
+                    return Err(ErrorBody::new(
+                        ErrorCode::Unavailable,
+                        "delivery vault is unavailable; repair or run offline vault-rekey before importing",
+                    ));
+                }
+                let now = federation::now();
+                if matches!(sub.phase, Phase::Revoked | Phase::Deleted) || sub.expires_at <= now {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "cannot import a revoked or expired subscription",
+                    ));
+                }
+                if sub.phase != Phase::Active || !self.data.accounts.device_enabled(sub.device) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "subscription, logical device, and user must be active before importing",
+                    ));
+                }
+                let p: DeliveryImportPayload = parse_secret_params(payload)?;
+                let token = self
+                    .strict_parse_subscription_url(&p.url)
+                    .map_err(|_| ErrorBody::new(ErrorCode::ValidationFailed, "invalid subscription URL or mismatched origin"))?;
+                if !sub.matches_token(&token) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "provided subscription URL does not match this subscription",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!("Import existing subscription URL into Hub managed vault for {id}"),
+                    affected_objects: vec![format!("subscription:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({
+                        "delivery_mode_from": sub.delivery_mode,
+                        "delivery_mode_to": DeliveryMode::Managed,
+                        "url_generation": sub.url_generation,
+                        "rotates_url": false,
+                    }),
+                    warnings: vec![
+                        "Original URL, digest, proxy credentials, and grants remain unchanged; bearer token will be sealed with the per-instance AEAD key.".into(),
+                    ],
+                })
+            }
+            Action::SubscriptionDeliveryMode => {
+                let p: DeliveryModePayload = parse_params(payload)?;
+                match p.scope.as_str() {
+                    "instance" => {
+                        if p.purge_existing && p.mode != DeliveryMode::DigestOnly {
+                            return Err(ErrorBody::new(
+                                ErrorCode::ValidationFailed,
+                                "purge_existing is only valid when switching instance default to digest_only",
+                            ));
+                        }
+                        if p.mode == DeliveryMode::Managed && self.vault.status() == VaultStatus::Unavailable {
+                            return Err(ErrorBody::new(
+                                ErrorCode::Unavailable,
+                                "delivery vault is unavailable; repair or run offline vault-rekey first",
+                            ));
+                        }
+                        let mut warnings = vec![
+                            "Changing the instance default applies to future subscriptions and never rotates existing URLs.".into(),
+                        ];
+                        if p.purge_existing {
+                            warnings.push("Existing managed ciphertexts will be purged from the vault; existing URLs remain valid via digest.".into());
+                        }
+                        Ok(PlanImpact {
+                            summary: format!("Set Hub default subscription delivery mode to {}", p.mode.as_str()),
+                            affected_objects: vec!["hub:delivery_mode".into()],
+                            affects_connections: false,
+                            requires_restart: false,
+                            diff: json!({
+                                "scope": "instance",
+                                "delivery_mode_from": self.config.effective_delivery_mode(),
+                                "delivery_mode_to": p.mode,
+                                "purge_existing": p.purge_existing,
+                                "rotates_url": false,
+                            }),
+                            warnings,
+                        })
+                    }
+                    "subscription" => {
+                        if p.purge_existing {
+                            return Err(ErrorBody::new(
+                                ErrorCode::ValidationFailed,
+                                "purge_existing is only valid for instance-level mode changes",
+                            ));
+                        }
+                        let id = require_resource_uuid(resource_id)?;
+                        let sub = self
+                            .data
+                            .accounts
+                            .subscriptions
+                            .get(&id)
+                            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "unknown subscription"))?;
+                        if !sub.is_live() || sub.expires_at <= federation::now() {
+                            return Err(ErrorBody::new(
+                                ErrorCode::ValidationFailed,
+                                "subscription is terminal or expired",
+                            ));
+                        }
+                        if p.mode == DeliveryMode::Managed && self.vault.status() == VaultStatus::Unavailable {
+                            return Err(ErrorBody::new(
+                                ErrorCode::Unavailable,
+                                "delivery vault is unavailable; repair or run offline vault-rekey first",
+                            ));
+                        }
+                        let warnings = if p.mode == DeliveryMode::DigestOnly {
+                            vec!["Switching to digest_only removes the sealed URL from Hub vault; existing URL continues working via digest.".into()]
+                        } else {
+                            vec!["Switching to managed without an existing sealed URL marks delivery status as missing until imported or explicitly rotated; no URL is rotated automatically.".into()]
+                        };
+                        Ok(PlanImpact {
+                            summary: format!("Set delivery mode of subscription {id} to {}", p.mode.as_str()),
+                            affected_objects: vec![format!("subscription:{id}")],
+                            affects_connections: false,
+                            requires_restart: false,
+                            diff: json!({
+                                "scope": "subscription",
+                                "delivery_mode_from": sub.delivery_mode,
+                                "delivery_mode_to": p.mode,
+                                "rotates_url": false,
+                            }),
+                            warnings,
+                        })
+                    }
+                    _ => Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "scope must be 'instance' or 'subscription'",
+                    )),
+                }
             }
             Action::RoutingSetDefault => {
                 let p: DefaultPolicyPayload = parse_params(payload)?;
@@ -1080,7 +1303,7 @@ impl App {
                 let res = self
                     .admin(Command::UserAdd { name: p.name })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::UserRename => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1088,7 +1311,7 @@ impl App {
                 let res = self
                     .admin(Command::UserRename { id, name: p.name })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::UserSetEnabled => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1099,12 +1322,12 @@ impl App {
                         enabled: p.enabled,
                     })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::UserDelete => {
                 let id = require_resource_uuid(resource_id)?;
                 let res = self.admin(Command::UserDelete { id }).map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::DeviceCreate => {
                 let p: DeviceCreatePayload = parse_params(payload)?;
@@ -1112,7 +1335,7 @@ impl App {
                 let res = self
                     .admin(Command::DeviceAdd { user, name: p.name })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::DeviceRename => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1120,7 +1343,7 @@ impl App {
                 let res = self
                     .admin(Command::DeviceRename { id, name: p.name })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::DeviceSetEnabled => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1131,7 +1354,7 @@ impl App {
                         enabled: p.enabled,
                     })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::DeviceRevoke => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1142,7 +1365,7 @@ impl App {
                         delete: p.delete,
                     })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::SubscriptionOnboard => {
                 let p: OnboardPayload = parse_params(payload)?;
@@ -1159,22 +1382,53 @@ impl App {
                     })
                     .map_err(domain_err)?;
                 let url = raw["url"].as_str().unwrap_or_default().to_owned();
+                let sub_id_str = raw["subscription_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let sub_id = parse_uuid(&sub_id_str)?;
+                let (url_gen, digest_hex, managed) = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&sub_id)
+                    .map(|s| {
+                        (
+                            s.url_generation,
+                            hex::encode(s.digest_bytes()),
+                            s.delivery_mode == DeliveryMode::Managed,
+                        )
+                    })
+                    .unwrap_or((1, String::new(), false));
                 let summary = json!({
                     "user_id": raw["user_id"],
                     "device_id": raw["device_id"],
                     "subscription_id": raw["subscription_id"],
+                    "url_generation": url_gen,
+                    "delivery_mode": if managed { "managed" } else { "digest_only" },
                     "url_delivery_ready": true,
                 });
+                let notice = if managed {
+                    "Protected subscription link. Stored encrypted in Hub managed vault; authorized repeat reveal is available."
+                } else {
+                    "One-time protected subscription link. Save now; stored digest is irreversible."
+                };
                 let delivery = (
                     "subscription_url".into(),
                     json!({
                         "subscription_id": raw["subscription_id"],
+                        "url_generation": url_gen,
                         "url": url,
                     }),
-                    "One-time protected subscription link. Save now; stored digest is irreversible."
-                        .into(),
+                    notice.into(),
                 );
-                Ok((summary, Some(delivery)))
+                let binding = DeliveryBinding {
+                    instance_id: self.instance_id_string(),
+                    subscription_id: sub_id_str,
+                    url_generation: url_gen,
+                    digest_hex,
+                };
+                Ok((summary, Some(delivery), Some(binding)))
             }
             Action::SubscriptionCreate => {
                 let p: SubCreatePayload = parse_params(payload)?;
@@ -1184,20 +1438,51 @@ impl App {
                     .admin(Command::SubCreate { device, profile })
                     .map_err(domain_err)?;
                 let url = raw["url"].as_str().unwrap_or_default().to_owned();
+                let sub_id_str = raw["subscription_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let sub_id = parse_uuid(&sub_id_str)?;
+                let (url_gen, digest_hex, managed) = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&sub_id)
+                    .map(|s| {
+                        (
+                            s.url_generation,
+                            hex::encode(s.digest_bytes()),
+                            s.delivery_mode == DeliveryMode::Managed,
+                        )
+                    })
+                    .unwrap_or((1, String::new(), false));
                 let summary = json!({
                     "subscription_id": raw["subscription_id"],
+                    "url_generation": url_gen,
+                    "delivery_mode": if managed { "managed" } else { "digest_only" },
                     "url_delivery_ready": true,
                 });
+                let notice = if managed {
+                    "Protected subscription link. Stored encrypted in Hub managed vault; authorized repeat reveal is available."
+                } else {
+                    "One-time protected subscription link. Save now; stored digest is irreversible."
+                };
                 let delivery = (
                     "subscription_url".into(),
                     json!({
                         "subscription_id": raw["subscription_id"],
+                        "url_generation": url_gen,
                         "url": url,
                     }),
-                    "One-time protected subscription link. Save now; stored digest is irreversible."
-                        .into(),
+                    notice.into(),
                 );
-                Ok((summary, Some(delivery)))
+                let binding = DeliveryBinding {
+                    instance_id: self.instance_id_string(),
+                    subscription_id: sub_id_str,
+                    url_generation: url_gen,
+                    digest_hex,
+                };
+                Ok((summary, Some(delivery), Some(binding)))
             }
             Action::SubscriptionEdit => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1206,7 +1491,7 @@ impl App {
                 let res = self
                     .admin(Command::SubEdit { id, profile })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::SubscriptionTransition => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1214,7 +1499,7 @@ impl App {
                 let res = self
                     .admin(Command::SubTransition { id, phase: p.phase })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::SubscriptionRotateUrl => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1222,33 +1507,59 @@ impl App {
                     .admin(Command::SubRotateUrl { id })
                     .map_err(domain_err)?;
                 let url = raw["url"].as_str().unwrap_or_default().to_owned();
+                let (url_gen, digest_hex, managed) = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&id)
+                    .map(|s| {
+                        (
+                            s.url_generation,
+                            hex::encode(s.digest_bytes()),
+                            s.delivery_mode == DeliveryMode::Managed,
+                        )
+                    })
+                    .unwrap_or((1, String::new(), false));
                 let summary = json!({
                     "subscription_id": raw["subscription_id"],
+                    "url_generation": url_gen,
+                    "delivery_mode": if managed { "managed" } else { "digest_only" },
                     "url_rotated": true,
                     "proxy_credentials_rotated": false,
                     "url_delivery_ready": true,
                 });
+                let notice = if managed {
+                    "Rotated subscription URL (sealed in Hub managed vault). Previous link is invalid; proxy credentials unchanged."
+                } else {
+                    "Rotated one-time subscription URL. Previous link is invalid; proxy credentials unchanged."
+                };
                 let delivery = (
                     "subscription_url".into(),
                     json!({
                         "subscription_id": raw["subscription_id"],
+                        "url_generation": url_gen,
                         "url": url,
                     }),
-                    "Rotated one-time subscription URL. Previous link is invalid; proxy credentials unchanged."
-                        .into(),
+                    notice.into(),
                 );
-                Ok((summary, Some(delivery)))
+                let binding = DeliveryBinding {
+                    instance_id: self.instance_id_string(),
+                    subscription_id: id.to_string(),
+                    url_generation: url_gen,
+                    digest_hex,
+                };
+                Ok((summary, Some(delivery), Some(binding)))
             }
             Action::SubscriptionRotateCredentials => {
                 let id = require_resource_uuid(resource_id)?;
                 let res = self
                     .admin(Command::SubRotateCredentials { id })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::SubscriptionExport => {
                 let id = require_resource_uuid(resource_id)?;
-                let p: ExportPayload = parse_params(payload)?;
+                let p: ExportPayload = parse_secret_params(payload)?;
                 let raw = self
                     .admin(Command::ExportSubscription {
                         id,
@@ -1267,6 +1578,19 @@ impl App {
                     "ready": raw["ready"],
                     "yaml_delivery_ready": snapshot.is_some(),
                 });
+                let (url_gen, digest_hex) = self
+                    .data
+                    .accounts
+                    .subscriptions
+                    .get(&id)
+                    .map(|s| (s.url_generation, hex::encode(s.digest_bytes())))
+                    .unwrap_or((1, String::new()));
+                let binding = snapshot.as_ref().map(|_| DeliveryBinding {
+                    instance_id: self.instance_id_string(),
+                    subscription_id: id.to_string(),
+                    url_generation: url_gen,
+                    digest_hex,
+                });
                 let delivery = snapshot.map(|yaml| {
                     (
                         "subscription_yaml".into(),
@@ -1278,7 +1602,31 @@ impl App {
                             .into(),
                     )
                 });
-                Ok((summary, delivery))
+                Ok((summary, delivery, binding))
+            }
+            Action::SubscriptionDeliveryImport => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: DeliveryImportPayload = parse_secret_params(payload)?;
+                let res = self
+                    .admin(Command::ImportSubscriptionDelivery { id, url: p.url })
+                    .map_err(domain_err)?;
+                Ok((res, None, None))
+            }
+            Action::SubscriptionDeliveryMode => {
+                let p: DeliveryModePayload = parse_params(payload)?;
+                let sub_id = if p.scope == "subscription" {
+                    Some(require_resource_uuid(resource_id)?)
+                } else {
+                    None
+                };
+                let res = self
+                    .admin(Command::SetDeliveryMode {
+                        subscription_id: sub_id,
+                        mode: p.mode,
+                        purge_existing: p.purge_existing,
+                    })
+                    .map_err(domain_err)?;
+                Ok((res, None, None))
             }
             Action::RoutingSetDefault => {
                 let p: DefaultPolicyPayload = parse_params(payload)?;
@@ -1286,7 +1634,7 @@ impl App {
                 let res = self
                     .admin(Command::SetPolicyDefault { policy })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::FederationInvite => {
                 let raw = self.admin(Command::Invite).map_err(domain_err)?;
@@ -1310,14 +1658,14 @@ impl App {
                     "One-time federation invitation token. Transfer confidentially to the target Outpost."
                         .into(),
                 );
-                Ok((summary, Some(delivery)))
+                Ok((summary, Some(delivery), None))
             }
             Action::FederationInviteCancel => {
                 let id = require_resource_uuid(resource_id)?;
                 let res = self
                     .admin(Command::InviteCancel { id })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::FederationApprove => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1325,7 +1673,7 @@ impl App {
                 let res = self
                     .admin(Command::Approve { id, code: p.code })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::FederationRevokePair => {
                 let id = require_resource_uuid(resource_id)?;
@@ -1336,7 +1684,7 @@ impl App {
                         immediate: p.immediate,
                     })
                     .map_err(domain_err)?;
-                Ok((res, None))
+                Ok((res, None, None))
             }
             Action::BackupCreate => {
                 let backup = self.backup();
@@ -1378,6 +1726,7 @@ impl App {
                         "includes_private_keys": false,
                         "restore_entry": "ftlnav-hub backup restore <FILE>",
                     }),
+                    None,
                     None,
                 ))
             }
@@ -1455,6 +1804,19 @@ pub(crate) fn parse_params<T: for<'de> Deserialize<'de>>(value: &Value) -> Resul
         .map_err(|e| ErrorBody::new(ErrorCode::ValidationFailed, e.to_string()))
 }
 
+/// Static non-echoing parser for secret-bearing payloads so invalid bearer URLs
+/// are never reflected in `ErrorBody` messages or logs.
+pub(crate) fn parse_secret_params<T: for<'de> Deserialize<'de>>(
+    value: &Value,
+) -> Result<T, ErrorBody> {
+    serde_json::from_value(value.clone()).map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::ValidationFailed,
+            "invalid secret-bearing delivery payload",
+        )
+    })
+}
+
 pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, ErrorBody> {
     Uuid::parse_str(value).map_err(|_| ErrorBody::new(ErrorCode::ValidationFailed, "invalid UUID"))
 }
@@ -1472,7 +1834,18 @@ fn validation_err(err: anyhow::Error) -> ErrorBody {
 pub(crate) fn domain_err(err: anyhow::Error) -> ErrorBody {
     let text = err.to_string();
     let lower = text.to_ascii_lowercase();
-    let code = if lower.contains("unknown ") {
+    let code = if lower.contains("revision_conflict:") {
+        ErrorCode::RevisionConflict
+    } else if lower.contains("forbidden:") {
+        ErrorCode::Forbidden
+    } else if lower.contains("vault is unavailable")
+        || lower.contains("vault is not ready")
+        || lower.contains("vault_unavailable")
+        || lower.contains("ciphertext not found")
+        || lower.contains("aead authentication failed")
+    {
+        ErrorCode::Unavailable
+    } else if lower.contains("unknown ") {
         ErrorCode::NotFound
     } else if lower.contains("not_supported") || lower.contains("unsupported") {
         ErrorCode::NotSupported
@@ -1654,6 +2027,21 @@ struct ExportPayload {
     yaml: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryImportPayload {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryModePayload {
+    scope: String,
+    mode: DeliveryMode,
+    #[serde(default)]
+    purge_existing: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1724,6 +2112,8 @@ mod tests {
             lease_secs: 600,
             default_policy: PolicyName::CnWhitelistV1,
             fallback_probe: None,
+            delivery_mode: None,
+            delivery_schema: None,
         };
         let app = App::open(&dir, config).unwrap();
         (dir, app)
@@ -1813,7 +2203,7 @@ mod tests {
         else {
             panic!("expected execute");
         };
-        let (summary, delivery) = app
+        let (summary, delivery, _) = app
             .v2_execute_sync(
                 ticket.action,
                 ticket.resource_id.as_deref(),
@@ -1873,7 +2263,7 @@ mod tests {
         else {
             panic!("expected execute");
         };
-        let (inv_summary, inv_delivery) = app
+        let (inv_summary, inv_delivery, _) = app
             .v2_execute_sync(inv_ticket.action, None, &inv_ticket.payload)
             .unwrap();
         assert!(inv_summary.get("invitation").is_none());
@@ -1905,6 +2295,222 @@ mod tests {
         assert!(delivered.content["invitation"].as_str().unwrap().len() == 64);
         let journal = std::fs::read_to_string(dir.join("v2-operations.json")).unwrap();
         assert!(!journal.contains(delivered.content["invitation"].as_str().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_delivery_import_mode_switch_rotation_and_canary_hygiene() {
+        let (dir, mut app) = test_app();
+        let mut coord = OperationCoordinator::open(&dir);
+        let now = v2::now_unix();
+
+        // 1. Default upgraded/digest-only instance has no vault files and delivery capability advertised.
+        let caps = app.v2_capabilities();
+        let dlv_cap = caps.delivery.expect("delivery.v1 capability present");
+        assert_eq!(dlv_cap.api_version, 1);
+        assert_eq!(dlv_cap.default_mode, "digest_only");
+        assert_eq!(dlv_cap.vault_status, "not_initialized");
+        assert!(!dir.join("delivery-vault.json").exists());
+
+        // 2. Create user, device, and digest-only subscription.
+        let user = app
+            .admin(Command::UserAdd {
+                name: "Alice".into(),
+            })
+            .unwrap();
+        let uid: Uuid = serde_json::from_value(user["id"].clone()).unwrap();
+        let dev = app
+            .admin(Command::DeviceAdd {
+                user: uid,
+                name: "Duo".into(),
+            })
+            .unwrap();
+        let did: Uuid = serde_json::from_value(dev["id"].clone()).unwrap();
+        let created = app
+            .admin(Command::SubCreate {
+                device: did,
+                profile: ProfileEdit::default(),
+            })
+            .unwrap();
+        let sub_id: Uuid = serde_json::from_value(created["subscription_id"].clone()).unwrap();
+        let orig_url = created["url"].as_str().unwrap().to_owned();
+        let orig_token = orig_url.rsplit('/').next().unwrap().to_owned();
+
+        // Digest-only sub shows external_holder, cannot reveal, can import.
+        let view0 = app
+            .v2_read_sync(Method::SubscriptionsGet, &json!({"id": sub_id}))
+            .unwrap();
+        assert_eq!(view0["delivery_mode"], "digest_only");
+        assert_eq!(view0["delivery_status"], "external_holder");
+        assert_eq!(view0["can_reveal"], false);
+        assert_eq!(view0["can_import"], true);
+        assert_eq!(view0["url_generation"], 1);
+        assert!(app.reveal_managed(sub_id, None, false).is_err());
+
+        // 3. Negative imports: wrong origin, wrong token, bad format rejected without changing state.
+        assert!(
+            app.v2_plan(
+                Action::SubscriptionDeliveryImport,
+                Some(&sub_id.to_string()),
+                &json!({"url": format!("https://evil.test/s/{orig_token}")})
+            )
+            .is_err()
+        );
+        let wrong_hex = "ab".repeat(32);
+        assert!(
+            app.v2_plan(
+                Action::SubscriptionDeliveryImport,
+                Some(&sub_id.to_string()),
+                &json!({"url": format!("https://hub.example.test:8443/s/{wrong_hex}")})
+            )
+            .is_err()
+        );
+
+        // 4. Lossless holder import via plan/commit preserves URL, digest, and url_generation=1!
+        let rev_pre = app.state_revision();
+        let imp_plan_params = PlanParams {
+            actor_id: "op".into(),
+            session_id: "s1".into(),
+            action: Action::SubscriptionDeliveryImport,
+            resource_id: Some(sub_id.to_string()),
+            if_revision: Some(rev_pre.clone()),
+            if_digest: None,
+            idempotency_key: "k-imp-1".into(),
+            payload: json!({"url": orig_url}),
+        };
+        let imp_impact = app
+            .v2_plan(
+                imp_plan_params.action,
+                imp_plan_params.resource_id.as_deref(),
+                &imp_plan_params.payload,
+            )
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&imp_impact)
+                .unwrap()
+                .contains(&orig_token)
+        );
+        let imp_plan = coord
+            .create_plan(&imp_plan_params, &rev_pre, None, imp_impact, now)
+            .unwrap();
+        let CommitReady::Execute(imp_ticket) = coord
+            .prepare_commit(
+                &CommitParams {
+                    actor_id: "op".into(),
+                    session_id: "s1".into(),
+                    plan_id: imp_plan.plan_id,
+                    idempotency_key: "k-imp-1".into(),
+                    expected_revision: Some(rev_pre),
+                    expected_digest: None,
+                    confirm: true,
+                },
+                &app.state_revision(),
+                None,
+                now,
+            )
+            .unwrap()
+        else {
+            panic!("expected execute");
+        };
+        let (imp_summary, _, _) = app
+            .v2_execute_sync(
+                imp_ticket.action,
+                imp_ticket.resource_id.as_deref(),
+                &imp_ticket.payload,
+            )
+            .unwrap();
+        assert_eq!(imp_summary["delivery_status"], "managed");
+        assert_eq!(imp_summary["rotates_url"], false);
+        coord
+            .record_outcome(
+                &imp_ticket,
+                CommitOutcome {
+                    state: OperationState::Succeeded,
+                    revision_after: app.state_revision(),
+                    summary: Some(imp_summary),
+                    error: None,
+                    delivery: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        // 5. Repeatable reveal returns EXACT same URL without changing revision!
+        let rev_before_reveal = app.state_revision();
+        let r1 = app.reveal_managed(sub_id, Some(1), false).unwrap();
+        let r2 = app.reveal_managed(sub_id, Some(1), false).unwrap();
+        assert_eq!(&*r1.url, &orig_url);
+        assert_eq!(&*r2.url, &orig_url);
+        assert_eq!(app.state_revision(), rev_before_reveal);
+
+        // 6. DeliveryBinding live drift check rejects after URL rotation!
+        let binding_gen1 = DeliveryBinding {
+            instance_id: app.instance_id_string(),
+            subscription_id: sub_id.to_string(),
+            url_generation: 1,
+            digest_hex: r1.digest_hex.clone(),
+        };
+        assert!(app.validate_delivery_binding(&binding_gen1).is_ok());
+
+        let rotated = app.admin(Command::SubRotateUrl { id: sub_id }).unwrap();
+        let new_url = rotated["url"].as_str().unwrap().to_owned();
+        assert_ne!(new_url, orig_url);
+        assert_eq!(rotated["url_generation"], 2);
+        assert_eq!(
+            app.validate_delivery_binding(&binding_gen1)
+                .unwrap_err()
+                .code,
+            ErrorCode::RevisionConflict
+        );
+        let r3 = app.reveal_managed(sub_id, Some(2), false).unwrap();
+        assert_eq!(&*r3.url, &new_url);
+
+        // 7. Switching managed -> digest_only removes ciphertext; switching back marks 'missing' without auto-rotating!
+        app.admin(Command::SetDeliveryMode {
+            subscription_id: Some(sub_id),
+            mode: DeliveryMode::DigestOnly,
+            purge_existing: false,
+        })
+        .unwrap();
+        let view_dig = app
+            .v2_read_sync(Method::SubscriptionsGet, &json!({"id": sub_id}))
+            .unwrap();
+        assert_eq!(view_dig["delivery_status"], "external_holder");
+        assert!(app.reveal_managed(sub_id, None, false).is_err());
+
+        app.admin(Command::SetDeliveryMode {
+            subscription_id: Some(sub_id),
+            mode: DeliveryMode::Managed,
+            purge_existing: false,
+        })
+        .unwrap();
+        let view_miss = app
+            .v2_read_sync(Method::SubscriptionsGet, &json!({"id": sub_id}))
+            .unwrap();
+        assert_eq!(view_miss["delivery_status"], "missing");
+        assert_eq!(view_miss["url_generation"], 2);
+        assert_eq!(view_miss["can_reveal"], false);
+        assert_eq!(view_miss["can_import"], true);
+
+        // 8. Secret canary absent from journal, status, diagnostics, and subscription views!
+        let new_token = new_url.rsplit('/').next().unwrap();
+        let journal = std::fs::read_to_string(dir.join("v2-operations.json")).unwrap();
+        let diag = serde_json::to_string(
+            &app.v2_read_sync(Method::DiagnosticsSummary, &json!({}))
+                .unwrap(),
+        )
+        .unwrap();
+        let sublist = serde_json::to_string(
+            &app.v2_read_sync(Method::SubscriptionsList, &json!({}))
+                .unwrap(),
+        )
+        .unwrap();
+        for tok in [&orig_token, new_token] {
+            assert!(!journal.contains(tok));
+            assert!(!diag.contains(tok));
+            assert!(!sublist.contains(tok));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
