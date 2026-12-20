@@ -1843,6 +1843,9 @@ pub(crate) fn domain_err(err: anyhow::Error) -> ErrorBody {
         || lower.contains("vault_unavailable")
         || lower.contains("ciphertext not found")
         || lower.contains("aead authentication failed")
+        || lower.contains("mode 0600")
+        || lower.contains("mode 0700")
+        || lower.contains("hard links")
     {
         ErrorCode::Unavailable
     } else if lower.contains("unknown ") {
