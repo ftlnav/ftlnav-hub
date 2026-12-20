@@ -100,6 +100,13 @@ struct Invitation {
     cancelled: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct TelemetryAuthScope {
+    pub outpost_id: Uuid,
+    pub allowed_endpoints: std::collections::BTreeSet<String>,
+    pub allowed_authz: std::collections::BTreeSet<String>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct PairView {
     #[serde(flatten)]
@@ -330,6 +337,44 @@ impl Federation {
             return Err(SCOPE);
         }
         pair.sync(request, now())
+    }
+
+    pub fn authorize_telemetry(
+        &self,
+        hub_id: Uuid,
+        id: Uuid,
+        bearer: &str,
+        outpost_instance_id: &str,
+        grant_id: &str,
+    ) -> WireResult<TelemetryAuthScope> {
+        let pair = self.authenticated_pair(hub_id, id, bearer)?;
+        let instant = now();
+        if pair.status(instant).status != PairState::Active {
+            return Err(SCOPE);
+        }
+        if pair.outpost_id.to_string() != outpost_instance_id {
+            return Err(SCOPE);
+        }
+        let grant = pair.grant.as_ref().ok_or(SCOPE)?;
+        if !grant.enabled || grant.expires_at <= instant || grant.grant_id.to_string() != grant_id {
+            return Err(SCOPE);
+        }
+        let allowed_endpoints: std::collections::BTreeSet<String> = grant
+            .allowed_endpoint_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let allowed_authz: std::collections::BTreeSet<String> = pair
+            .authorizations
+            .iter()
+            .filter(|(_, authz)| grant.allowed_endpoint_ids.contains(&authz.endpoint_id))
+            .map(|(authz_id, _)| authz_id.to_string())
+            .collect();
+        Ok(TelemetryAuthScope {
+            outpost_id: pair.outpost_id,
+            allowed_endpoints,
+            allowed_authz,
+        })
     }
 
     fn authenticated_pair(&self, hub_id: Uuid, id: Uuid, bearer: &str) -> WireResult<&Pair> {

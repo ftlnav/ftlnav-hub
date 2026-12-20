@@ -25,7 +25,7 @@ pub(super) struct Pair {
     pub comparison_code: String,
     pending_until: Timestamp,
     pub hub_approved: bool,
-    grant: Option<Grant>,
+    pub grant: Option<Grant>,
     endpoints: BTreeMap<Uuid, Endpoint>,
     endpoint_protocols: BTreeMap<Uuid, Protocol>,
     endpoint_revision: Revision,

@@ -140,6 +140,20 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct AuthzAttribution {
+    pub authorization_id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub subscription_id: String,
+    pub pair_id: String,
+    pub endpoint_id: String,
+    pub generation: u64,
+    pub retired: bool,
+}
+
 pub struct App {
     config: Config,
     database: Database,
@@ -231,6 +245,54 @@ impl App {
 
     pub fn sync(&mut self, id: Uuid, bearer: &str, body: SyncRequest) -> Result<SyncResponse> {
         self.mutate(|config, data| Ok(data.federation.sync(config.hub_id, id, bearer, body)?))
+    }
+
+    pub fn authorize_telemetry(
+        &self,
+        id: Uuid,
+        bearer: &str,
+        outpost_instance_id: &str,
+        grant_id: &str,
+    ) -> Result<crate::federation::TelemetryAuthScope, WireError> {
+        self.data.federation.authorize_telemetry(
+            self.config.hub_id,
+            id,
+            bearer,
+            outpost_instance_id,
+            grant_id,
+        )
+    }
+
+    pub fn telemetry_attribution_index(
+        &self,
+    ) -> std::collections::BTreeMap<String, AuthzAttribution> {
+        let mut index = std::collections::BTreeMap::new();
+        for sub in self.data.accounts.subscriptions.values() {
+            let Some(device) = self.data.accounts.devices.get(&sub.device) else {
+                continue;
+            };
+            let Some(user) = self.data.accounts.users.get(&device.user) else {
+                continue;
+            };
+            for binding in &sub.bindings {
+                index.insert(
+                    binding.id.to_string(),
+                    AuthzAttribution {
+                        authorization_id: binding.id.to_string(),
+                        user_id: user.id.to_string(),
+                        user_name: user.name.clone(),
+                        device_id: device.id.to_string(),
+                        device_name: device.name.clone(),
+                        subscription_id: sub.id.to_string(),
+                        pair_id: binding.scope.pair.to_string(),
+                        endpoint_id: binding.scope.endpoint.to_string(),
+                        generation: binding.generation,
+                        retired: binding.retired,
+                    },
+                );
+            }
+        }
+        index
     }
 
     pub fn profile(&self, secret: &str) -> Result<String> {

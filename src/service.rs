@@ -20,10 +20,15 @@ use axum::{
 use ftlnav_ops::{
     local_admin::{self as api, Frame},
     local_admin_v2 as v2,
+    telemetry::{
+        DEFAULT_MAX_STORAGE_BYTES, FederationTelemetryAck, FederationTelemetryBatch,
+        MAX_FED_BATCH_BUCKETS, TELEMETRY_FEDERATION_VERSION, TELEMETRY_SCHEMA_VERSION,
+        TelemetryEvent, TelemetrySeriesQuery, TelemetryStore,
+    },
 };
 use ftlnav_spec::{
     BEGIN_PATH, CONFIRM_PATH, ErrorCode, MAX_BODY_BYTES, PAIR_PATH, PairBegin, PairConfirm,
-    Problem, RULE_SET_PATH, SUBSCRIPTION_PATH, SYNC_PATH, SyncRequest, VERSION,
+    Problem, RULE_SET_PATH, SUBSCRIPTION_PATH, SYNC_PATH, SyncRequest, TELEMETRY_PATH, VERSION,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -62,6 +67,18 @@ struct Shared {
     commit_lock: Mutex<()>,
     rules_write: Mutex<()>,
     public_requests: Semaphore,
+    telemetry: Mutex<TelemetryStore>,
+}
+
+fn telemetry_max_storage_bytes() -> u64 {
+    std::env::var("FTLNAV_TELEMETRY_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_STORAGE_BYTES)
+}
+
+fn open_telemetry_store(root: &Path) -> Result<TelemetryStore> {
+    TelemetryStore::open(root, telemetry_max_storage_bytes())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,6 +125,7 @@ pub async fn run(root: &Path) -> Result<()> {
     let local_path = root.join(ADMIN_NAME);
     let unix = local_listener(&local_path)?;
     let _socket_cleanup = SocketCleanup(local_path);
+    let telemetry_store = open_telemetry_store(root)?;
     let shared = Arc::new(Shared {
         root: root.to_owned(),
         app: Mutex::new(app),
@@ -115,16 +133,40 @@ pub async fn run(root: &Path) -> Result<()> {
         commit_lock: Mutex::new(()),
         rules_write: Mutex::new(()),
         public_requests: Semaphore::new(64),
+        telemetry: Mutex::new(telemetry_store),
+    });
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let retention_shared = shared.clone();
+    let retention_task = tokio::spawn(async move {
+        let mut tick = time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let now_ts = crate::federation::now();
+                    let mut store = retention_shared.telemetry.lock().await;
+                    let _ = store.enforce_retention_and_budget(now_ts);
+                }
+            }
+        }
     });
     let mut terminate = signal(SignalKind::terminate())?;
     let interrupt = tokio::signal::ctrl_c();
     let public = axum::serve(tls, routes(shared.clone())).with_graceful_shutdown(async move {
         tokio::select! { _ = interrupt => {}, _ = terminate.recv() => {} }
     });
-    tokio::select! {
+    let res = tokio::select! {
         result = public => result.context("Hub HTTPS listener exited"),
         result = local_loop(unix, shared) => result.context("Hub local listener exited"),
-    }
+    };
+    let _ = stop_tx.send(true);
+    let _ = retention_task.await;
+    res
 }
 
 fn routes(shared: Arc<Shared>) -> Router {
@@ -133,6 +175,7 @@ fn routes(shared: Arc<Shared>) -> Router {
         .route(CONFIRM_PATH, post(confirm))
         .route(PAIR_PATH, get(pair))
         .route(SYNC_PATH, post(sync))
+        .route(TELEMETRY_PATH, post(telemetry_ingest))
         .route(SUBSCRIPTION_PATH, get(subscription))
         .route(RULE_SET_PATH, get(rule))
         .fallback(not_found)
@@ -224,6 +267,84 @@ async fn sync(
     Ok(Json(reply).into_response())
 }
 
+async fn telemetry_ingest(
+    State(shared): State<Arc<Shared>>,
+    path: Result<RoutePath<Uuid>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Json<FederationTelemetryBatch>, JsonRejection>,
+) -> ApiResult {
+    let id = parameter(path)?;
+    let secret = bearer(&headers)?;
+    let batch = json_input(body)?;
+    if batch.version != TELEMETRY_FEDERATION_VERSION
+        || batch.pair_id != id.to_string()
+        || batch.buckets.len() > MAX_FED_BATCH_BUCKETS
+    {
+        return Err(fault(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest));
+    }
+    let scope = shared
+        .app
+        .lock()
+        .await
+        .authorize_telemetry(id, secret, &batch.outpost_instance_id, &batch.grant_id)
+        .map_err(anyhow::Error::from)?;
+
+    let mut accepted_candidates = Vec::with_capacity(batch.buckets.len());
+    let mut rejected = 0usize;
+    let outpost_str = scope.outpost_id.to_string();
+    for bucket in &batch.buckets {
+        if bucket.outpost_instance_id != outpost_str {
+            return Err(fault(StatusCode::FORBIDDEN, ErrorCode::ScopeDenied));
+        }
+        if !scope.allowed_endpoints.contains(&bucket.endpoint_id)
+            || !scope.allowed_authz.contains(&bucket.authorization_id)
+        {
+            rejected += 1;
+            continue;
+        }
+        accepted_candidates.push(bucket.clone());
+    }
+
+    let now_ts = crate::federation::now();
+    if accepted_candidates.is_empty() && rejected > 0 {
+        let mut store = shared.telemetry.lock().await;
+        let _ = store.record_event(TelemetryEvent {
+            id: format!("fed-scope-deny-{id}-{}", batch.seq),
+            ts: now_ts,
+            severity: "warning".into(),
+            category: "security".into(),
+            source: "hub.federation".into(),
+            title: "Rejected out-of-scope federation telemetry batch".into(),
+            detail: Some(format!("pair_id={id} rejected_buckets={rejected}")),
+            endpoint_id: None,
+            pair_id: Some(id.to_string()),
+        });
+        return Err(fault(StatusCode::FORBIDDEN, ErrorCode::ScopeDenied));
+    }
+
+    let (accepted_buckets, duplicate_buckets) = {
+        let mut store = shared.telemetry.lock().await;
+        let res = store
+            .ingest_remote_buckets(&accepted_candidates, now_ts)
+            .map_err(|_| fault(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Unavailable))?;
+        for ev in &batch.events {
+            let mut sanitized = ev.clone();
+            sanitized.pair_id = Some(id.to_string());
+            let _ = store.record_event(sanitized);
+        }
+        res
+    };
+
+    Ok(Json(FederationTelemetryAck {
+        version: TELEMETRY_FEDERATION_VERSION,
+        accepted_buckets,
+        duplicate_buckets,
+        rejected_buckets: rejected,
+        last_seq: batch.seq,
+    })
+    .into_response())
+}
+
 async fn subscription(
     State(shared): State<Arc<Shared>>,
     path: Result<RoutePath<String>, PathRejection>,
@@ -276,6 +397,7 @@ fn rule_response(headers: &HeaderMap, bytes: Vec<u8>) -> Response {
 
 type ApiResult = Result<Response, ApiError>;
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     problem: Problem,
@@ -822,6 +944,263 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
             serde_json::to_value(delivered)
                 .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode delivery failed"))
         }
+        Method::TelemetryCapabilities => {
+            let storage = shared.telemetry.lock().await.storage_stats();
+            Ok(serde_json::json!({
+                "schema_version": TELEMETRY_SCHEMA_VERSION,
+                "supported": true,
+                "role": "hub",
+                "authority": "hub_federated_authorized_attribution",
+                "sample_interval_secs": ftlnav_ops::telemetry::SAMPLE_INTERVAL_SECS,
+                "resolutions": ["minute", "hour", "day"],
+                "retention": {
+                    "minute_secs": ftlnav_ops::telemetry::MINUTE_RETENTION_SECS,
+                    "hour_secs": ftlnav_ops::telemetry::HOUR_RETENTION_SECS,
+                    "day_secs": ftlnav_ops::telemetry::DAY_RETENTION_SECS,
+                },
+                "attribution_dimensions": ["user", "device", "subscription", "endpoint", "protocol"],
+                "attribution_label": "逻辑设备授权流量",
+                "direct_traffic_observable": false,
+                "storage": storage,
+            }))
+        }
+        Method::TelemetrySnapshot => {
+            let now_ts = crate::federation::now();
+            let attribution = shared.app.lock().await.telemetry_attribution_index();
+            let mut snap = shared
+                .telemetry
+                .lock()
+                .await
+                .snapshot(now_ts, None)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "telemetry snapshot failed"))?;
+
+            // Attribute per-authorization traffic strictly to Hub's own users, logical devices, and subscriptions.
+            struct DeviceAgg {
+                name: String,
+                user_id: String,
+                user_name: String,
+                u_bps: f64,
+                d_bps: f64,
+                u_24: u64,
+                d_24: u64,
+            }
+            let mut by_user: std::collections::BTreeMap<String, (String, f64, f64, u64, u64)> =
+                std::collections::BTreeMap::new();
+            let mut by_device: std::collections::BTreeMap<String, DeviceAgg> =
+                std::collections::BTreeMap::new();
+            let mut by_sub: std::collections::BTreeMap<
+                String,
+                (String, String, f64, f64, u64, u64),
+            > = std::collections::BTreeMap::new();
+            let mut unattributed_up = 0u64;
+            let mut unattributed_down = 0u64;
+
+            if let Some(items) = snap.get("by_authorization").and_then(|v| v.as_array()) {
+                for item in items {
+                    let authz_id = item
+                        .get("authorization_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let u_bps = item
+                        .get("upload_bps")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let d_bps = item
+                        .get("download_bps")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let u_24 = item
+                        .get("upload_bytes_24h")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let d_24 = item
+                        .get("download_bytes_24h")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if let Some(attr) = attribution.get(authz_id) {
+                        let ue = by_user
+                            .entry(attr.user_id.clone())
+                            .or_insert_with(|| (attr.user_name.clone(), 0.0, 0.0, 0, 0));
+                        ue.1 += u_bps;
+                        ue.2 += d_bps;
+                        ue.3 += u_24;
+                        ue.4 += d_24;
+
+                        let de =
+                            by_device
+                                .entry(attr.device_id.clone())
+                                .or_insert_with(|| DeviceAgg {
+                                    name: attr.device_name.clone(),
+                                    user_id: attr.user_id.clone(),
+                                    user_name: attr.user_name.clone(),
+                                    u_bps: 0.0,
+                                    d_bps: 0.0,
+                                    u_24: 0,
+                                    d_24: 0,
+                                });
+                        de.u_bps += u_bps;
+                        de.d_bps += d_bps;
+                        de.u_24 += u_24;
+                        de.d_24 += d_24;
+
+                        let se = by_sub
+                            .entry(attr.subscription_id.clone())
+                            .or_insert_with(|| {
+                                (attr.device_id.clone(), attr.user_id.clone(), 0.0, 0.0, 0, 0)
+                            });
+                        se.2 += u_bps;
+                        se.3 += d_bps;
+                        se.4 += u_24;
+                        se.5 += d_24;
+                    } else {
+                        unattributed_up += u_24;
+                        unattributed_down += d_24;
+                    }
+                }
+            }
+
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("role".into(), serde_json::json!("hub"));
+                obj.insert(
+                    "authority".into(),
+                    serde_json::json!("hub_federated_authorized_attribution"),
+                );
+                obj.insert(
+                    "attribution_label".into(),
+                    serde_json::json!("逻辑设备授权流量"),
+                );
+                obj.insert("direct_traffic_observable".into(), serde_json::json!(false));
+                obj.insert(
+                    "by_user".into(),
+                    serde_json::Value::Array(
+                        by_user
+                            .into_iter()
+                            .map(|(uid, (name, u_bps, d_bps, u_24, d_24))| {
+                                serde_json::json!({
+                                    "user_id": uid,
+                                    "user_name": name,
+                                    "upload_bps": (u_bps * 100.0).round() / 100.0,
+                                    "download_bps": (d_bps * 100.0).round() / 100.0,
+                                    "upload_bytes_24h": u_24,
+                                    "download_bytes_24h": d_24,
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "by_device".into(),
+                    serde_json::Value::Array(
+                        by_device
+                            .into_iter()
+                            .map(|(did, d)| {
+                                serde_json::json!({
+                                    "device_id": did,
+                                    "device_name": d.name,
+                                    "user_id": d.user_id,
+                                    "user_name": d.user_name,
+                                    "attribution_scope": "logical_device_authorization",
+                                    "upload_bps": (d.u_bps * 100.0).round() / 100.0,
+                                    "download_bps": (d.d_bps * 100.0).round() / 100.0,
+                                    "upload_bytes_24h": d.u_24,
+                                    "download_bytes_24h": d.d_24,
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "by_subscription".into(),
+                    serde_json::Value::Array(
+                        by_sub
+                            .into_iter()
+                            .map(|(sid, (did, uid, u_bps, d_bps, u_24, d_24))| {
+                                serde_json::json!({
+                                    "subscription_id": sid,
+                                    "device_id": did,
+                                    "user_id": uid,
+                                    "upload_bps": (u_bps * 100.0).round() / 100.0,
+                                    "download_bps": (d_bps * 100.0).round() / 100.0,
+                                    "upload_bytes_24h": u_24,
+                                    "download_bytes_24h": d_24,
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "unattributed_bytes_24h".into(),
+                    serde_json::json!({
+                        "upload": unattributed_up,
+                        "download": unattributed_down,
+                        "total": unattributed_up + unattributed_down,
+                    }),
+                );
+            }
+            Ok(snap)
+        }
+        Method::TelemetrySeries => {
+            let query: TelemetrySeriesQuery = parse_params(&request.params)?;
+            let now_ts = crate::federation::now();
+            let filter_set = if query.user_id.is_some()
+                || query.device_id.is_some()
+                || query.subscription_id.is_some()
+            {
+                let attribution = shared.app.lock().await.telemetry_attribution_index();
+                let mut set = std::collections::BTreeSet::new();
+                for (authz_id, attr) in attribution {
+                    if let Some(uid) = &query.user_id
+                        && &attr.user_id != uid
+                    {
+                        continue;
+                    }
+                    if let Some(did) = &query.device_id
+                        && &attr.device_id != did
+                    {
+                        continue;
+                    }
+                    if let Some(sid) = &query.subscription_id
+                        && &attr.subscription_id != sid
+                    {
+                        continue;
+                    }
+                    set.insert(authz_id);
+                }
+                Some(set)
+            } else {
+                None
+            };
+            shared
+                .telemetry
+                .lock()
+                .await
+                .query_series(&query, now_ts, filter_set.as_ref())
+                .map_err(|_| {
+                    ErrorBody::new(ErrorCode::Unavailable, "telemetry series query failed")
+                })
+        }
+        Method::TelemetryEvents => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct EventsParams {
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let params: EventsParams = parse_params(&request.params)?;
+            let limit = params.limit.unwrap_or(50).clamp(1, 200);
+            let items = shared
+                .telemetry
+                .lock()
+                .await
+                .list_events(limit)
+                .map_err(|_| {
+                    ErrorBody::new(ErrorCode::Unavailable, "telemetry events query failed")
+                })?;
+            Ok(serde_json::json!({
+                "items": items,
+                "total": items.len(),
+            }))
+        }
         Method::Status | Method::Health | Method::DiagnosticsSummary => {
             let mut value = shared
                 .app
@@ -829,12 +1208,19 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 .await
                 .v2_read_sync(request.method, &request.params)?;
             let journal = shared.coordinator.lock().await.journal_status();
+            let telem_storage = shared.telemetry.lock().await.storage_stats();
             if let Some(obj) = value.as_object_mut() {
                 if journal.locked && obj.contains_key("health") {
                     obj.insert("health".into(), serde_json::json!("degraded"));
                 }
                 if let Ok(jv) = serde_json::to_value(journal) {
                     obj.insert("operation_journal".into(), jv);
+                }
+                if request.method == Method::DiagnosticsSummary {
+                    obj.insert(
+                        "telemetry".into(),
+                        serde_json::json!({ "storage": telem_storage }),
+                    );
                 }
             }
             Ok(value)
@@ -1071,6 +1457,7 @@ mod conditional_tests {
             commit_lock: Mutex::new(()),
             rules_write: Mutex::new(()),
             public_requests: Semaphore::new(16),
+            telemetry: Mutex::new(open_telemetry_store(dir).unwrap()),
         })
     }
 
@@ -1371,6 +1758,327 @@ mod conditional_tests {
             .unwrap();
         assert_eq!(pairs_view["invitations"].as_array().unwrap().len(), 1);
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hub_telemetry_ingest_enforces_grant_isolation_and_idempotent_dedup() {
+        use ftlnav_ops::telemetry::{BucketRecord, Direction};
+        use ftlnav_spec::{
+            ClientParameters, Endpoint, EndpointHealth, Grant, PairBegin, PairConfirm, Protocol,
+            SyncRequest,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = std::env::temp_dir().join(format!("ftlnav-hub-telem-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let cfg = make_test_config(&dir);
+        let hub_id = cfg.hub_id;
+        let shared = make_test_shared(&dir, cfg);
+
+        let outpost_id = Uuid::new_v4();
+        let ep_allowed = Uuid::new_v4();
+        let ep_forbidden = Uuid::new_v4();
+        let grant_id = Uuid::new_v4();
+        let pair_secret = crate::federation::new_token().unwrap();
+        let token_digest = hex::encode(crate::federation::token_digest(&pair_secret.0).unwrap());
+        let now_ts = crate::federation::now();
+
+        let (pair_id, authz_id, user_id, device_id) = {
+            let mut app = shared.app.lock().await;
+            let inv = app.admin(Command::Invite).unwrap()["invitation"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let began = app
+                .begin(PairBegin {
+                    version: VERSION,
+                    hub_id,
+                    outpost_id,
+                    attempt_id: Uuid::new_v4(),
+                    invitation: ftlnav_spec::Secret(inv),
+                    token_digest,
+                    protocols: vec![Protocol::Hysteria2],
+                })
+                .unwrap();
+            let grant = Grant {
+                grant_id,
+                pair_id: began.pair_id,
+                revision: 1,
+                enabled: true,
+                allowed_endpoint_ids: vec![ep_allowed],
+                max_authorizations: 16,
+                expires_at: now_ts + 3600,
+            };
+            let ep = Endpoint {
+                endpoint_id: ep_allowed,
+                display_name: "hy2-1".into(),
+                advertise_host: "outpost.example.test".into(),
+                advertise_port: 8443,
+                enabled: true,
+                health: EndpointHealth::Ready,
+                parameters: ClientParameters::Hysteria2 {
+                    server_name: "outpost.example.test".into(),
+                },
+            };
+            app.confirm(
+                began.pair_id,
+                &pair_secret.0,
+                PairConfirm {
+                    version: VERSION,
+                    hub_id,
+                    outpost_id,
+                    grant: grant.clone(),
+                    endpoints: vec![ep.clone()],
+                },
+            )
+            .unwrap();
+            app.admin(Command::Approve {
+                id: began.pair_id,
+                code: began.comparison_code.clone(),
+            })
+            .unwrap();
+            app.sync(
+                began.pair_id,
+                &pair_secret.0,
+                SyncRequest {
+                    version: VERSION,
+                    hub_id,
+                    outpost_id,
+                    pair_id: began.pair_id,
+                    activate: true,
+                    terminated: false,
+                    endpoint_revision: 1,
+                    acknowledged_revision: 0,
+                    grant,
+                    endpoints: vec![ep],
+                    applied: vec![],
+                },
+            )
+            .unwrap();
+
+            let user_val = app
+                .admin(Command::UserAdd {
+                    name: "alice".into(),
+                })
+                .unwrap();
+            let user_id: Uuid = user_val["id"].as_str().unwrap().parse().unwrap();
+            let dev_val = app
+                .admin(Command::DeviceAdd {
+                    user: user_id,
+                    name: "alice-laptop".into(),
+                })
+                .unwrap();
+            let device_id: Uuid = dev_val["id"].as_str().unwrap().parse().unwrap();
+            let _sub = app
+                .admin(Command::SubCreate {
+                    device: device_id,
+                    profile: crate::subscriptions::ProfileEdit {
+                        scope: Some(vec![crate::subscriptions::Scope {
+                            pair: began.pair_id,
+                            endpoint: ep_allowed,
+                        }]),
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            let attr = app.telemetry_attribution_index();
+            let authz_id = attr.keys().next().unwrap().clone();
+            (
+                began.pair_id,
+                authz_id,
+                user_id.to_string(),
+                device_id.to_string(),
+            )
+        };
+
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", pair_secret.0)).unwrap(),
+        );
+        let bucket_ts = (now_ts / 60) * 60;
+        let valid_batch = FederationTelemetryBatch {
+            version: TELEMETRY_FEDERATION_VERSION,
+            outpost_instance_id: outpost_id.to_string(),
+            pair_id: pair_id.to_string(),
+            grant_id: grant_id.to_string(),
+            sent_at: now_ts,
+            seq: 1,
+            buckets: vec![
+                BucketRecord {
+                    outpost_instance_id: outpost_id.to_string(),
+                    endpoint_id: ep_allowed.to_string(),
+                    protocol: "hysteria2".into(),
+                    authorization_id: authz_id.clone(),
+                    direction: Direction::Upload,
+                    counter_epoch: 1,
+                    bucket_ts,
+                    delta_bytes: 524_487,
+                    samples_observed: 3,
+                    samples_expected: 12,
+                    peak_rate_bps: 104_897.4,
+                    gap_count: 0,
+                    reset_count: 0,
+                    last_seq: 10,
+                },
+                BucketRecord {
+                    outpost_instance_id: outpost_id.to_string(),
+                    endpoint_id: ep_allowed.to_string(),
+                    protocol: "hysteria2".into(),
+                    authorization_id: authz_id.clone(),
+                    direction: Direction::Download,
+                    counter_epoch: 1,
+                    bucket_ts,
+                    delta_bytes: 32_904,
+                    samples_observed: 3,
+                    samples_expected: 12,
+                    peak_rate_bps: 6_580.8,
+                    gap_count: 0,
+                    reset_count: 0,
+                    last_seq: 11,
+                },
+            ],
+            events: vec![],
+        };
+
+        // 1. Valid ingestion succeeds, and replay is 100% idempotent (zero double count).
+        for round in 0..3 {
+            let resp = telemetry_ingest(
+                State(shared.clone()),
+                Ok(RoutePath(pair_id)),
+                auth_headers.clone(),
+                Ok(Json(valid_batch.clone())),
+            )
+            .await
+            .expect("valid batch accepted");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let ack: FederationTelemetryAck = serde_json::from_slice(&bytes).unwrap();
+            if round == 0 {
+                assert_eq!(ack.accepted_buckets, 2);
+                assert_eq!(ack.duplicate_buckets, 0);
+            } else {
+                assert_eq!(ack.accepted_buckets, 0);
+                assert_eq!(ack.duplicate_buckets, 2);
+            }
+        }
+
+        // 2. Cross-Hub / ungranted endpoint / unknown authorization batch is REJECTED with 403.
+        let cross_hub_batch = FederationTelemetryBatch {
+            version: TELEMETRY_FEDERATION_VERSION,
+            outpost_instance_id: outpost_id.to_string(),
+            pair_id: pair_id.to_string(),
+            grant_id: grant_id.to_string(),
+            sent_at: now_ts,
+            seq: 2,
+            buckets: vec![BucketRecord {
+                outpost_instance_id: outpost_id.to_string(),
+                endpoint_id: ep_forbidden.to_string(),
+                protocol: "hysteria2".into(),
+                authorization_id: Uuid::new_v4().to_string(),
+                direction: Direction::Upload,
+                counter_epoch: 1,
+                bucket_ts,
+                delta_bytes: 9_999_999,
+                samples_observed: 1,
+                samples_expected: 12,
+                peak_rate_bps: 1_000.0,
+                gap_count: 0,
+                reset_count: 0,
+                last_seq: 99,
+            }],
+            events: vec![],
+        };
+        let err = telemetry_ingest(
+            State(shared.clone()),
+            Ok(RoutePath(pair_id)),
+            auth_headers.clone(),
+            Ok(Json(cross_hub_batch)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+
+        // 3. Snapshot attributes exact bytes to Alice & alice-laptop (no double count, no leaked bytes).
+        let snap = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id.to_string(),
+                v2::Method::TelemetrySnapshot,
+                serde_json::json!({}),
+            ),
+        )
+        .await
+        .result
+        .expect("hub telemetry.snapshot");
+        assert_eq!(snap["totals_bytes"]["1h"]["upload"], 524_487);
+        assert_eq!(snap["totals_bytes"]["1h"]["download"], 32_904);
+        assert_eq!(snap["by_user"][0]["user_id"], user_id);
+        assert_eq!(snap["by_user"][0]["upload_bytes_24h"], 524_487);
+        assert_eq!(snap["by_device"][0]["device_id"], device_id);
+        assert_eq!(
+            snap["by_device"][0]["attribution_scope"],
+            "logical_device_authorization"
+        );
+        assert_eq!(snap["unattributed_bytes_24h"]["total"], 0);
+
+        // 4. Series filtered by user_id returns exact points; unknown user returns empty.
+        let s_ok = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id.to_string(),
+                v2::Method::TelemetrySeries,
+                serde_json::json!({ "resolution": "minute", "user_id": user_id }),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(s_ok["points"].as_array().unwrap().len(), 1);
+        let s_none = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id.to_string(),
+                v2::Method::TelemetrySeries,
+                serde_json::json!({ "resolution": "minute", "user_id": Uuid::new_v4().to_string() }),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(s_none["points"].as_array().unwrap().len(), 0);
+
+        // 5. Revoking pair immediately blocks further telemetry push with 403/401.
+        shared
+            .app
+            .lock()
+            .await
+            .admin(Command::RevokePair {
+                id: pair_id,
+                immediate: false,
+            })
+            .unwrap();
+        let err = telemetry_ingest(
+            State(shared.clone()),
+            Ok(RoutePath(pair_id)),
+            auth_headers,
+            Ok(Json(valid_batch)),
+        )
+        .await
+        .unwrap_err();
+        let status = err.into_response().status();
+        assert!(matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
