@@ -59,6 +59,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCAL_INPUT_TIMEOUT: Duration = Duration::from_secs(3);
 const LOCAL_OUTPUT_TIMEOUT: Duration = Duration::from_secs(5);
 const RULE_WRITE_TIMEOUT: Duration = Duration::from_secs(180);
+const REVEAL_RATE_WINDOW_SECS: i64 = 60;
+const REVEAL_RATE_MAX_REQUESTS: usize = 20;
 
 struct Shared {
     root: PathBuf,
@@ -66,6 +68,7 @@ struct Shared {
     coordinator: Mutex<v2::OperationCoordinator>,
     commit_lock: Mutex<()>,
     rules_write: Mutex<()>,
+    reveal_rate: Mutex<std::collections::VecDeque<i64>>,
     public_requests: Semaphore,
     telemetry: Mutex<TelemetryStore>,
 }
@@ -132,6 +135,7 @@ pub async fn run(root: &Path) -> Result<()> {
         coordinator: Mutex::new(v2::OperationCoordinator::open(root)),
         commit_lock: Mutex::new(()),
         rules_write: Mutex::new(()),
+        reveal_rate: Mutex::new(std::collections::VecDeque::new()),
         public_requests: Semaphore::new(64),
         telemetry: Mutex::new(telemetry_store),
     });
@@ -759,24 +763,69 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     tokio::time::sleep(Duration::from_secs(300)).await;
                 }
                 let rev_after = app.state_revision();
-                let outcome = match exec {
-                    Ok((summary, delivery)) => CommitOutcome {
-                        state: OperationState::Succeeded,
-                        revision_after: rev_after,
-                        summary: Some(summary),
-                        error: None,
-                        delivery,
-                    },
-                    Err(err) => CommitOutcome {
-                        state: OperationState::Failed,
-                        revision_after: rev_after,
-                        summary: None,
-                        error: Some(err),
-                        delivery: None,
-                    },
+                let instance_id = app.instance_id_string();
+                let (outcome, delivery_binding, audit_err) = match exec {
+                    Ok((summary, delivery, binding)) => (
+                        CommitOutcome {
+                            state: OperationState::Succeeded,
+                            revision_after: rev_after,
+                            summary: Some(summary),
+                            error: None,
+                            delivery,
+                        },
+                        binding,
+                        None,
+                    ),
+                    Err(err) => {
+                        let code = err.code.as_str().to_owned();
+                        (
+                            CommitOutcome {
+                                state: OperationState::Failed,
+                                revision_after: rev_after,
+                                summary: None,
+                                error: Some(err),
+                                delivery: None,
+                            },
+                            None,
+                            Some(code),
+                        )
+                    }
                 };
+                if matches!(
+                    ticket.action,
+                    Action::SubscriptionDeliveryImport
+                        | Action::SubscriptionDeliveryMode
+                        | Action::SubscriptionRotateUrl
+                        | Action::SubscriptionExport
+                ) {
+                    let url_gen = delivery_binding
+                        .as_ref()
+                        .map(|b| b.url_generation)
+                        .unwrap_or(0);
+                    let _ = crate::vault::append_audit(
+                        &shared.root,
+                        &crate::vault::DeliveryAuditEntry {
+                            ts: v2::now_utc(),
+                            actor_id: ticket.actor_id.clone(),
+                            instance_id,
+                            subscription_id: ticket
+                                .resource_id
+                                .clone()
+                                .unwrap_or_else(|| "instance".into()),
+                            url_generation: url_gen,
+                            action: ticket.action.as_str().into(),
+                            outcome: if audit_err.is_none() { "ok" } else { "denied" }.into(),
+                            error_code: audit_err,
+                        },
+                    );
+                }
                 let mut coord = shared.coordinator.lock().await;
-                let record = coord.record_outcome(&ticket, outcome, v2::now_unix())?;
+                let record = coord.record_outcome_with_binding(
+                    &ticket,
+                    outcome,
+                    delivery_binding,
+                    v2::now_unix(),
+                )?;
                 return serde_json::to_value(record).map_err(|_| {
                     ErrorBody::new(ErrorCode::Unavailable, "encode operation failed")
                 });
@@ -939,10 +988,299 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
         }
         Method::OperationsDelivery => {
             let p: DeliveryParams = parse_params(&request.params)?;
+            // Strict lock order: app -> coordinator (matches commit_lock -> app -> coordinator).
+            let app = shared.app.lock().await;
+            let instance_id = app.instance_id_string();
             let mut coord = shared.coordinator.lock().await;
-            let delivered = coord.consume_delivery(&p, v2::now_unix())?;
+            let mut bound_sub = String::new();
+            let mut bound_gen = 0u64;
+            let res = coord.consume_delivery_checked(&p, v2::now_unix(), |binding| {
+                if let Some(b) = binding {
+                    bound_sub = b.subscription_id.clone();
+                    bound_gen = b.url_generation;
+                    app.validate_delivery_binding(b)?;
+                }
+                Ok(())
+            });
+            if !bound_sub.is_empty() || p.operation_id.starts_with("dlv_") {
+                let _ = crate::vault::append_audit(
+                    &shared.root,
+                    &crate::vault::DeliveryAuditEntry {
+                        ts: v2::now_utc(),
+                        actor_id: p.actor_id.clone(),
+                        instance_id,
+                        subscription_id: if bound_sub.is_empty() {
+                            p.operation_id.clone()
+                        } else {
+                            bound_sub
+                        },
+                        url_generation: bound_gen,
+                        action: "subscription.delivery.consume".into(),
+                        outcome: if res.is_ok() { "ok" } else { "denied" }.into(),
+                        error_code: res.as_ref().err().map(|e| e.code.as_str().into()),
+                    },
+                );
+            }
+            let delivered = res?;
             serde_json::to_value(delivered)
                 .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode delivery failed"))
+        }
+        Method::SubscriptionDeliveryReveal => {
+            let p: v2::DeliveryRevealParams = parse_params(&request.params)?;
+            if !v2::valid_id(&p.actor_id, 64) || !v2::valid_id(&p.session_id, 64) {
+                return Err(ErrorBody::new(
+                    ErrorCode::ValidationFailed,
+                    "invalid actor_id or session_id",
+                ));
+            }
+            let sub_id = parse_uuid(&p.subscription_id)?;
+            if !p.confirm {
+                return Err(ErrorBody::new(
+                    ErrorCode::ValidationFailed,
+                    "explicit operator reveal confirmation is required",
+                ));
+            }
+            let now_ts = v2::now_unix();
+            {
+                let mut rate = shared.reveal_rate.lock().await;
+                while rate
+                    .front()
+                    .is_some_and(|ts| now_ts.saturating_sub(*ts) >= REVEAL_RATE_WINDOW_SECS)
+                {
+                    rate.pop_front();
+                }
+                if rate.len() >= REVEAL_RATE_MAX_REQUESTS {
+                    let instance_id = shared.app.lock().await.instance_id_string();
+                    let _ = crate::vault::append_audit(
+                        &shared.root,
+                        &crate::vault::DeliveryAuditEntry {
+                            ts: v2::now_utc(),
+                            actor_id: p.actor_id.clone(),
+                            instance_id,
+                            subscription_id: sub_id.to_string(),
+                            url_generation: 0,
+                            action: "subscription.delivery.reveal".into(),
+                            outcome: "denied".into(),
+                            error_code: Some(ErrorCode::RateLimited.as_str().into()),
+                        },
+                    );
+                    return Err(ErrorBody::new(
+                        ErrorCode::RateLimited,
+                        "too many delivery reveal requests; wait before trying again",
+                    ));
+                }
+                rate.push_back(now_ts);
+            }
+            let mut app = shared.app.lock().await;
+            let instance_id = app.instance_id_string();
+            let revealed =
+                match app.reveal_managed(sub_id, p.expected_url_generation, p.include_yaml) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let body = domain_err(err);
+                        let _ = crate::vault::append_audit(
+                            &shared.root,
+                            &crate::vault::DeliveryAuditEntry {
+                                ts: v2::now_utc(),
+                                actor_id: p.actor_id.clone(),
+                                instance_id,
+                                subscription_id: sub_id.to_string(),
+                                url_generation: 0,
+                                action: "subscription.delivery.reveal".into(),
+                                outcome: "denied".into(),
+                                error_code: Some(body.code.as_str().into()),
+                            },
+                        );
+                        return Err(body);
+                    }
+                };
+            let yaml_included = revealed.yaml.is_some();
+            let mut content = serde_json::json!({
+                "subscription_id": revealed.subscription_id,
+                "url_generation": revealed.url_generation,
+                "url": &*revealed.url,
+                "publication_status": revealed.publication_status,
+                "published": revealed.published,
+                "expected": revealed.expected,
+                "ready": revealed.ready,
+            });
+            if let Some(yaml) = &revealed.yaml {
+                content["yaml"] = serde_json::Value::String(yaml.to_string());
+            }
+            let binding = v2::DeliveryBinding {
+                instance_id: instance_id.clone(),
+                subscription_id: revealed.subscription_id.to_string(),
+                url_generation: revealed.url_generation,
+                digest_hex: revealed.digest_hex.clone(),
+            };
+            let mut coord = shared.coordinator.lock().await;
+            let ticket = coord.register_ephemeral_delivery(
+                &p.actor_id,
+                &p.session_id,
+                "subscription_delivery".into(),
+                content,
+                "Protected managed subscription link. Handle confidentially; reusable bearer capability.".into(),
+                Some(binding),
+                v2::DEFAULT_EPHEMERAL_DELIVERY_TTL_SECS,
+                now_ts,
+            )?;
+            let _ = crate::vault::append_audit(
+                &shared.root,
+                &crate::vault::DeliveryAuditEntry {
+                    ts: v2::now_utc(),
+                    actor_id: p.actor_id.clone(),
+                    instance_id,
+                    subscription_id: revealed.subscription_id.to_string(),
+                    url_generation: revealed.url_generation,
+                    action: "subscription.delivery.reveal".into(),
+                    outcome: "ok".into(),
+                    error_code: None,
+                },
+            );
+            Ok(serde_json::json!({
+                "delivery_id": ticket.delivery_id,
+                "subscription_id": revealed.subscription_id,
+                "url_generation": revealed.url_generation,
+                "expires_at": ticket.expires_at,
+                "one_time": ticket.one_time,
+                "publication_status": revealed.publication_status,
+                "published": revealed.published,
+                "expected": revealed.expected,
+                "ready": revealed.ready,
+                "yaml_included": yaml_included,
+            }))
+        }
+        Method::SubscriptionDeliveryExport => {
+            let p: v2::DeliveryExportParams =
+                crate::app::admin_v2::parse_secret_params(&request.params)?;
+            if !v2::valid_id(&p.actor_id, 64) || !v2::valid_id(&p.session_id, 64) {
+                return Err(ErrorBody::new(
+                    ErrorCode::ValidationFailed,
+                    "invalid actor_id or session_id",
+                ));
+            }
+            let sub_id = parse_uuid(&p.subscription_id)?;
+            if !p.confirm {
+                return Err(ErrorBody::new(
+                    ErrorCode::ValidationFailed,
+                    "explicit operator export confirmation is required",
+                ));
+            }
+            let want_yaml = match p.format.as_str() {
+                "url" => false,
+                "yaml" => true,
+                _ => {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "format must be 'url' or 'yaml'",
+                    ));
+                }
+            };
+            let now_ts = v2::now_unix();
+            {
+                let mut rate = shared.reveal_rate.lock().await;
+                while rate
+                    .front()
+                    .is_some_and(|ts| now_ts.saturating_sub(*ts) >= REVEAL_RATE_WINDOW_SECS)
+                {
+                    rate.pop_front();
+                }
+                if rate.len() >= REVEAL_RATE_MAX_REQUESTS {
+                    return Err(ErrorBody::new(
+                        ErrorCode::RateLimited,
+                        "too many delivery export requests; wait before trying again",
+                    ));
+                }
+                rate.push_back(now_ts);
+            }
+            let mut app = shared.app.lock().await;
+            let instance_id = app.instance_id_string();
+            let revealed = match &p.url {
+                Some(raw_url) => app
+                    .verify_holder_export(sub_id, raw_url, p.expected_url_generation, want_yaml)
+                    .map_err(domain_err)?,
+                None => app
+                    .reveal_managed(sub_id, p.expected_url_generation, want_yaml)
+                    .map_err(domain_err)?,
+            };
+            if want_yaml && !revealed.ready {
+                return Err(ErrorBody::new(
+                    ErrorCode::Unavailable,
+                    "endpoint publication is pending; static YAML cannot be exported until ready",
+                ));
+            }
+            let (kind, content, notice) = if want_yaml {
+                (
+                    "subscription_yaml".to_owned(),
+                    serde_json::json!({
+                        "subscription_id": revealed.subscription_id,
+                        "url_generation": revealed.url_generation,
+                        "yaml": revealed.yaml.as_deref().map(String::as_str).unwrap_or(""),
+                        "publication_status": revealed.publication_status,
+                        "published": revealed.published,
+                        "expected": revealed.expected,
+                        "ready": revealed.ready,
+                    }),
+                    "One-time static YAML snapshot. Static files do not auto-refresh and include proxy credentials.".to_owned(),
+                )
+            } else {
+                (
+                    "subscription_url".to_owned(),
+                    serde_json::json!({
+                        "subscription_id": revealed.subscription_id,
+                        "url_generation": revealed.url_generation,
+                        "url": &*revealed.url,
+                        "publication_status": revealed.publication_status,
+                        "published": revealed.published,
+                        "expected": revealed.expected,
+                        "ready": revealed.ready,
+                    }),
+                    "Protected subscription link. Reusable bearer capability; keep private."
+                        .to_owned(),
+                )
+            };
+            let binding = v2::DeliveryBinding {
+                instance_id: instance_id.clone(),
+                subscription_id: revealed.subscription_id.to_string(),
+                url_generation: revealed.url_generation,
+                digest_hex: revealed.digest_hex.clone(),
+            };
+            let mut coord = shared.coordinator.lock().await;
+            let ticket = coord.register_ephemeral_delivery(
+                &p.actor_id,
+                &p.session_id,
+                kind,
+                content,
+                notice,
+                Some(binding),
+                v2::DEFAULT_EPHEMERAL_DELIVERY_TTL_SECS,
+                now_ts,
+            )?;
+            let _ = crate::vault::append_audit(
+                &shared.root,
+                &crate::vault::DeliveryAuditEntry {
+                    ts: v2::now_utc(),
+                    actor_id: p.actor_id.clone(),
+                    instance_id,
+                    subscription_id: revealed.subscription_id.to_string(),
+                    url_generation: revealed.url_generation,
+                    action: "subscription.delivery.export".into(),
+                    outcome: "ok".into(),
+                    error_code: None,
+                },
+            );
+            Ok(serde_json::json!({
+                "delivery_id": ticket.delivery_id,
+                "subscription_id": revealed.subscription_id,
+                "url_generation": revealed.url_generation,
+                "format": p.format,
+                "expires_at": ticket.expires_at,
+                "one_time": ticket.one_time,
+                "publication_status": revealed.publication_status,
+                "published": revealed.published,
+                "expected": revealed.expected,
+                "ready": revealed.ready,
+            }))
         }
         Method::TelemetryCapabilities => {
             let storage = shared.telemetry.lock().await.storage_stats();
@@ -1456,6 +1794,7 @@ mod conditional_tests {
             coordinator: Mutex::new(v2::OperationCoordinator::open(dir)),
             commit_lock: Mutex::new(()),
             rules_write: Mutex::new(()),
+            reveal_rate: Mutex::new(std::collections::VecDeque::new()),
             public_requests: Semaphore::new(16),
             telemetry: Mutex::new(open_telemetry_store(dir).unwrap()),
         })
@@ -1473,6 +1812,8 @@ mod conditional_tests {
             lease_secs: 600,
             default_policy: crate::policy::PolicyName::CnWhitelistV1,
             fallback_probe: None,
+            delivery_mode: None,
+            delivery_schema: None,
         }
     }
 
@@ -1708,11 +2049,11 @@ mod conditional_tests {
                 panic!("expected execute");
             };
             // Domain write succeeds in SQLite, then process dies before `record_outcome`!
-            let (_summary, delivery) = app
+            let (_summary, delivery, _) = app
                 .v2_execute_sync(ticket.action, None, &ticket.payload)
                 .unwrap();
             assert!(delivery.is_some());
-            (plan.plan_id, ticket.operation_id, rev0)
+            (plan.plan_id, ticket.operation_id.clone(), rev0)
         };
 
         // Phase 2: Service restarts. Coordinator recovers `running` -> `outcome_unknown`.
@@ -2078,6 +2419,227 @@ mod conditional_tests {
             status,
             StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delivery_v1_reveal_export_binding_replay_rate_limit_and_canary_audit() {
+        let dir = std::env::temp_dir().join(format!("ftlnav-hub-dlv-svc-{}", Uuid::new_v4()));
+        store::create_directory(&dir).unwrap();
+        let mut cfg = make_test_config(&dir);
+        cfg.set_delivery_mode(crate::config::DeliveryMode::Managed, true);
+        let hub_id = cfg.hub_id.to_string();
+        let shared = make_test_shared(&dir, cfg);
+
+        let (sub_id, orig_url, orig_token) = {
+            let mut app = shared.app.lock().await;
+            app.initialize_vault_if_managed().unwrap();
+            let u = app.admin(Command::UserAdd { name: "Bob".into() }).unwrap();
+            let uid: Uuid = serde_json::from_value(u["id"].clone()).unwrap();
+            let d = app
+                .admin(Command::DeviceAdd {
+                    user: uid,
+                    name: "Phone".into(),
+                })
+                .unwrap();
+            let did: Uuid = serde_json::from_value(d["id"].clone()).unwrap();
+            let s = app
+                .admin(Command::SubCreate {
+                    device: did,
+                    profile: crate::subscriptions::ProfileEdit::default(),
+                })
+                .unwrap();
+            let sid: Uuid = serde_json::from_value(s["subscription_id"].clone()).unwrap();
+            let url = s["url"].as_str().unwrap().to_owned();
+            let tok = url.rsplit('/').next().unwrap().to_owned();
+            (sid, url, tok)
+        };
+
+        let no_confirm = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::SubscriptionDeliveryReveal,
+                serde_json::json!({
+                    "actor_id": "op-1",
+                    "session_id": "sess-1",
+                    "subscription_id": sub_id,
+                    "confirm": false
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            no_confirm.error.unwrap().code,
+            v2::ErrorCode::ValidationFailed
+        );
+
+        let rev_before = shared.app.lock().await.state_revision();
+        let rev_resp = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::SubscriptionDeliveryReveal,
+                serde_json::json!({
+                    "actor_id": "op-1",
+                    "session_id": "sess-1",
+                    "subscription_id": sub_id,
+                    "expected_url_generation": 1,
+                    "include_yaml": true,
+                    "confirm": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(rev_resp.revision, rev_before);
+        let ticket = rev_resp.result.expect("reveal ticket");
+        assert!(
+            !serde_json::to_string(&ticket)
+                .unwrap()
+                .contains(&orig_token)
+        );
+        assert_eq!(ticket["yaml_included"], false);
+        let dlv_id = ticket["delivery_id"].as_str().unwrap().to_owned();
+
+        let wrong = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsDelivery,
+                serde_json::json!({"actor_id": "op-1", "session_id": "sess-wrong", "operation_id": dlv_id}),
+            ),
+        )
+        .await;
+        assert_eq!(wrong.error.unwrap().code, v2::ErrorCode::Forbidden);
+
+        let ok = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsDelivery,
+                serde_json::json!({"actor_id": "op-1", "session_id": "sess-1", "operation_id": dlv_id}),
+            ),
+        )
+        .await;
+        assert_eq!(ok.result.unwrap()["content"]["url"], orig_url);
+
+        let replay = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsDelivery,
+                serde_json::json!({"actor_id": "op-1", "session_id": "sess-1", "operation_id": dlv_id}),
+            ),
+        )
+        .await;
+        assert_eq!(replay.error.unwrap().code, v2::ErrorCode::PlanConsumed);
+
+        let r2 = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::SubscriptionDeliveryReveal,
+                serde_json::json!({
+                    "actor_id": "op-1",
+                    "session_id": "sess-1",
+                    "subscription_id": sub_id,
+                    "confirm": true
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let dlv2 = r2["delivery_id"].as_str().unwrap().to_owned();
+        let rotated = shared
+            .app
+            .lock()
+            .await
+            .admin(Command::SubRotateUrl { id: sub_id })
+            .unwrap();
+        let new_token = rotated["url"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let stale_consume = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::OperationsDelivery,
+                serde_json::json!({"actor_id": "op-1", "session_id": "sess-1", "operation_id": dlv2}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            stale_consume.error.unwrap().code,
+            v2::ErrorCode::RevisionConflict
+        );
+
+        let pending_yaml = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::SubscriptionDeliveryExport,
+                serde_json::json!({
+                    "actor_id": "op-1",
+                    "session_id": "sess-1",
+                    "subscription_id": sub_id,
+                    "format": "yaml",
+                    "confirm": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(pending_yaml.error.unwrap().code, v2::ErrorCode::Unavailable);
+
+        let mut hit_rate_limit = false;
+        for _ in 0..25 {
+            let r = handle_v2(
+                &shared,
+                v2_req(
+                    &hub_id,
+                    v2::Method::SubscriptionDeliveryReveal,
+                    serde_json::json!({
+                        "actor_id": "op-1",
+                        "session_id": "sess-1",
+                        "subscription_id": sub_id,
+                        "confirm": true
+                    }),
+                ),
+            )
+            .await;
+            if r.error
+                .as_ref()
+                .is_some_and(|e| e.code == v2::ErrorCode::RateLimited)
+            {
+                hit_rate_limit = true;
+                break;
+            }
+        }
+        assert!(hit_rate_limit);
+
+        let audit_text = std::fs::read_to_string(dir.join("delivery-audit.jsonl")).unwrap();
+        let diag = handle_v2(
+            &shared,
+            v2_req(
+                &hub_id,
+                v2::Method::DiagnosticsSummary,
+                serde_json::json!({}),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let diag_text = serde_json::to_string(&diag).unwrap();
+        for tok in [&orig_token, &new_token] {
+            assert!(!audit_text.contains(tok));
+            assert!(!diag_text.contains(tok));
+        }
+        assert!(diag["delivery_audit"]["count"].as_u64().unwrap() >= 5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

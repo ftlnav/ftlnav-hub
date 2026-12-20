@@ -20,6 +20,8 @@ mod store;
 mod subscriptions;
 #[cfg(target_os = "linux")]
 mod terminal;
+#[cfg(target_os = "linux")]
+mod vault;
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

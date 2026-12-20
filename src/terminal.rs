@@ -8,6 +8,7 @@ use terminal_ui_cliclack::Choice;
 pub(crate) enum MenuAction {
     Init,
     Status,
+    Connect,
     Onboard,
     Outpost,
     User,
@@ -22,12 +23,17 @@ pub(crate) fn main_menu() -> Result<Option<MenuAction>> {
     let locale = locale();
     let mut prompt = session(locale)?;
     let actions = [
+        (
+            MenuAction::Connect,
+            "Connect a device / Get subscription",
+            "接入设备 / 获取订阅",
+        ),
         (MenuAction::Status, "Status", "查看状态"),
         (MenuAction::Init, "Set up Hub", "初始化 Hub"),
         (MenuAction::Outpost, "Outpost pairings", "Outpost 配对"),
-        (MenuAction::Onboard, "Connect a device", "接入新设备"),
+        (MenuAction::Onboard, "Onboard new device", "接入新设备"),
         (MenuAction::User, "Users and devices", "用户和设备"),
-        (MenuAction::Sub, "Subscriptions", "订阅"),
+        (MenuAction::Sub, "Subscriptions", "订阅管理"),
         (MenuAction::Policy, "Routing policies", "路由策略"),
         (MenuAction::Rules, "Rule providers", "规则集"),
         (MenuAction::Doctor, "Diagnostics", "运行诊断"),
@@ -35,7 +41,7 @@ pub(crate) fn main_menu() -> Result<Option<MenuAction>> {
     ];
     let choices = actions.map(|(id, en, zh)| Choice::new(id, translate(locale, en, zh), ""));
     Ok(
-        submitted(prompt.select("FTL Nav Hub", &choices, &MenuAction::Status))?
+        submitted(prompt.select("FTL Nav Hub", &choices, &MenuAction::Connect))?
             .filter(|choice| *choice != MenuAction::Quit),
     )
 }
@@ -182,6 +188,42 @@ pub(crate) fn wizard(input: &mut InitFlags, sources: &serde_json::Value) -> Resu
             return Ok(false);
         };
         input.default_policy = Some(value);
+    }
+    {
+        use crate::config::DeliveryMode;
+        let modes = [
+            Choice::new(
+                DeliveryMode::Managed,
+                translate(
+                    locale,
+                    "Managed (auto per-instance AEAD key; repeatable authorized QR/URL reveal; does not defend against full host compromise)",
+                    "受保护托管（自动每实例 AEAD 密钥；支持授权重复查看与二维码；不防整机/同账号失陷）",
+                ),
+                "",
+            ),
+            Choice::new(
+                DeliveryMode::DigestOnly,
+                translate(
+                    locale,
+                    "Digest-only (legacy SHA-256 digest only; original URL cannot be recovered if lost)",
+                    "仅保存摘要（仅存 SHA-256 摘要，原地址遗失后无法找回、只能轮换）",
+                ),
+                "",
+            ),
+        ];
+        let Some(mode) = submitted(session.select(
+            &preview_field(
+                sources,
+                "delivery_mode",
+                translate(locale, "Subscription URL custody mode", "订阅地址托管模式"),
+            ),
+            &modes,
+            &input.delivery_mode.unwrap_or(DeliveryMode::Managed),
+        ))?
+        else {
+            return Ok(false);
+        };
+        input.delivery_mode = Some(mode);
     }
     Ok(true)
 }

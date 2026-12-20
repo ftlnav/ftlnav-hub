@@ -1,12 +1,13 @@
 use crate::{
-    config::Config,
+    config::{Config, DeliveryMode},
     federation::{self, Federation, WireError},
     policy::{self, Profile},
     rules,
     store::Database,
     subscriptions::{self, Accounts, Phase, ProfileEdit, Subscription},
+    vault::{Vault, VaultStatus},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ftlnav_spec::*;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub(crate) mod admin_v2;
 mod snapshot;
@@ -111,6 +113,25 @@ pub enum Command {
         url: String,
         yaml: bool,
     },
+    RevealSubscription {
+        id: Uuid,
+        #[serde(default)]
+        expected_url_generation: Option<u64>,
+        #[serde(default)]
+        yaml: bool,
+    },
+    ImportSubscriptionDelivery {
+        id: Uuid,
+        url: String,
+    },
+    GetDeliveryStatus,
+    SetDeliveryMode {
+        #[serde(default)]
+        subscription_id: Option<Uuid>,
+        mode: DeliveryMode,
+        #[serde(default)]
+        purge_existing: bool,
+    },
     RuleTask {
         task: crate::rule_tasks::Task,
     },
@@ -158,20 +179,294 @@ pub struct App {
     config: Config,
     database: Database,
     data: Data,
+    vault: Vault,
 }
 
 impl App {
     pub fn open(root: &Path, config: Config) -> Result<Self> {
-        let (database, data, fresh) = Database::open(root)?;
+        let (database, data, fresh) = Database::open::<Data>(root)?;
         ensure!(
             fresh,
             "Hub database watermark mismatch; restore current state before serving"
         );
+        let mut vault = Vault::open(root, config.hub_id);
+        if vault.is_ready() {
+            let now = federation::now();
+            let _ = vault.sweep_stale(|sub_id, url_gen, digest| {
+                data.accounts.subscriptions.get(&sub_id).is_some_and(|sub| {
+                    sub.is_live()
+                        && sub.expires_at > now
+                        && sub.delivery_mode == DeliveryMode::Managed
+                        && sub.url_generation == url_gen
+                        && sub.digest_bytes() == digest
+                })
+            });
+        }
         Ok(Self {
             config,
             database,
             data,
+            vault,
         })
+    }
+
+    pub fn initialize_vault_if_managed(&mut self) -> Result<()> {
+        if self.config.effective_delivery_mode() == DeliveryMode::Managed {
+            self.vault.ensure_initialized()?;
+            self.config.set_delivery_mode(DeliveryMode::Managed, true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn strict_parse_subscription_url(&self, raw_url: &str) -> Result<Zeroizing<String>> {
+        ensure!(
+            !raw_url.is_empty()
+                && raw_url.len() <= 2048
+                && !raw_url.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "invalid subscription URL format"
+        );
+        ensure!(
+            !raw_url.contains('?') && !raw_url.contains('#'),
+            "subscription URL must not contain query or fragment"
+        );
+        let prefix = format!("{}/s/", self.config.origin);
+        let token = raw_url
+            .strip_prefix(&prefix)
+            .context("subscription URL belongs to another origin")?;
+        ensure!(
+            token.len() == 64
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "subscription URL token format is invalid"
+        );
+        Ok(Zeroizing::new(token.to_owned()))
+    }
+
+    pub(crate) fn subscription_delivery_meta(&self, sub: &Subscription, now: i64) -> DeliveryMeta {
+        let enabled = self.data.accounts.device_enabled(sub.device);
+        let vault_status = self.vault.status();
+        let has_sealed = self
+            .vault
+            .has_valid_entry(sub.id, sub.url_generation, sub.digest_bytes());
+
+        let delivery_status = if matches!(sub.phase, Phase::Revoked | Phase::Deleted) {
+            "revoked"
+        } else if sub.expires_at <= now {
+            "expired"
+        } else if sub.delivery_mode == DeliveryMode::Managed
+            && vault_status == VaultStatus::Unavailable
+        {
+            "unavailable"
+        } else if sub.delivery_mode == DeliveryMode::Managed && !has_sealed {
+            "missing"
+        } else if sub.delivery_mode == DeliveryMode::DigestOnly {
+            "external_holder"
+        } else {
+            "managed"
+        };
+
+        let can_reveal = delivery_status == "managed"
+            && sub.phase == Phase::Active
+            && sub.expires_at > now
+            && enabled
+            && vault_status == VaultStatus::Ready;
+
+        let can_import = sub.phase == Phase::Active
+            && sub.expires_at > now
+            && enabled
+            && vault_status != VaultStatus::Unavailable
+            && matches!(delivery_status, "external_holder" | "missing");
+
+        let delivery_blocked_reason = if can_reveal {
+            None
+        } else if delivery_status == "revoked" {
+            Some("revoked")
+        } else if delivery_status == "expired" {
+            Some("expired")
+        } else if delivery_status == "unavailable" {
+            Some("vault_unavailable")
+        } else if delivery_status == "missing" {
+            Some("missing_original_url")
+        } else if delivery_status == "external_holder" {
+            Some("external_holder")
+        } else if sub.phase == Phase::Suspended {
+            Some("subscription_suspended")
+        } else if !enabled {
+            Some("device_or_user_disabled")
+        } else {
+            Some("vault_unavailable")
+        };
+
+        let published_count = sub.nodes(&self.data.federation, now).len();
+        let expected_count = sub.scope.len();
+        let rules_ready = rules::current(self.database.root())
+            .ok()
+            .flatten()
+            .is_some();
+        let publication_status = if !sub.is_active(now) || !enabled {
+            "inactive"
+        } else if published_count > 0 && published_count == expected_count && rules_ready {
+            "ready"
+        } else {
+            "pending"
+        };
+
+        DeliveryMeta {
+            delivery_status,
+            delivery_blocked_reason,
+            can_reveal,
+            can_import,
+            publication_status,
+            published_count,
+            expected_count,
+            rules_ready,
+        }
+    }
+
+    pub(crate) fn reveal_managed(
+        &mut self,
+        id: Uuid,
+        expected_url_generation: Option<u64>,
+        include_yaml: bool,
+    ) -> Result<RevealedDelivery> {
+        let now = federation::now();
+        let sub = self
+            .data
+            .accounts
+            .subscriptions
+            .get(&id)
+            .context("unknown subscription")?
+            .clone();
+        if let Some(expected_gen) = expected_url_generation {
+            ensure!(
+                sub.url_generation == expected_gen,
+                "revision_conflict: subscription URL generation changed"
+            );
+        }
+        ensure!(
+            !matches!(sub.phase, Phase::Revoked | Phase::Deleted),
+            "forbidden: subscription is revoked"
+        );
+        ensure!(sub.expires_at > now, "forbidden: subscription has expired");
+        ensure!(
+            sub.phase == Phase::Active,
+            "subscription is suspended; resume before delivery"
+        );
+        ensure!(
+            self.data.accounts.device_enabled(sub.device),
+            "logical device or user access is inactive"
+        );
+        ensure!(
+            sub.delivery_mode == DeliveryMode::Managed,
+            "subscription uses digest-only custody; supply original URL file or import first"
+        );
+        let token = self
+            .vault
+            .unseal(sub.id, sub.url_generation, sub.digest_bytes())?;
+        let url = Zeroizing::new(format!("{}/s/{}", self.config.origin, *token));
+        let meta = self.subscription_delivery_meta(&sub, now);
+        let ready = meta.publication_status == "ready";
+        let yaml = if include_yaml && ready {
+            Some(Zeroizing::new(self.profile(&token)?))
+        } else {
+            None
+        };
+        Ok(RevealedDelivery {
+            subscription_id: sub.id,
+            url_generation: sub.url_generation,
+            digest_hex: hex::encode(sub.digest_bytes()),
+            url,
+            yaml,
+            publication_status: meta.publication_status,
+            published: meta.published_count,
+            expected: meta.expected_count,
+            ready,
+        })
+    }
+
+    pub(crate) fn verify_holder_export(
+        &self,
+        id: Uuid,
+        raw_url: &str,
+        expected_url_generation: Option<u64>,
+        include_yaml: bool,
+    ) -> Result<RevealedDelivery> {
+        let now = federation::now();
+        let token = self.strict_parse_subscription_url(raw_url)?;
+        let sub = self
+            .data
+            .accounts
+            .subscriptions
+            .get(&id)
+            .context("unknown subscription")?;
+        if let Some(expected_gen) = expected_url_generation {
+            ensure!(
+                sub.url_generation == expected_gen,
+                "revision_conflict: subscription URL generation changed"
+            );
+        }
+        ensure!(
+            !matches!(sub.phase, Phase::Revoked | Phase::Deleted),
+            "forbidden: subscription is revoked"
+        );
+        ensure!(sub.expires_at > now, "forbidden: subscription has expired");
+        ensure!(
+            sub.phase == Phase::Active && self.data.accounts.device_enabled(sub.device),
+            "link does not match an active subscription"
+        );
+        ensure!(
+            sub.matches_token(&token),
+            "link does not match this subscription"
+        );
+        let meta = self.subscription_delivery_meta(sub, now);
+        let ready = meta.publication_status == "ready";
+        let yaml = if include_yaml && ready {
+            Some(Zeroizing::new(self.profile(&token)?))
+        } else {
+            None
+        };
+        Ok(RevealedDelivery {
+            subscription_id: sub.id,
+            url_generation: sub.url_generation,
+            digest_hex: hex::encode(sub.digest_bytes()),
+            url: Zeroizing::new(format!("{}/s/{}", self.config.origin, *token)),
+            yaml,
+            publication_status: meta.publication_status,
+            published: meta.published_count,
+            expected: meta.expected_count,
+            ready,
+        })
+    }
+
+    fn persist_config(&mut self, next: Config) -> Result<()> {
+        crate::store::private_write(
+            self.database.root(),
+            "instance.json",
+            &serde_json::to_vec_pretty(&next)?,
+        )?;
+        self.config = next;
+        Ok(())
+    }
+
+    fn best_effort_purge_inactive_vault(&mut self) {
+        if !self.vault.is_ready() {
+            return;
+        }
+        let now = federation::now();
+        let _ = self.vault.sweep_stale(|sub_id, url_gen, digest| {
+            self.data
+                .accounts
+                .subscriptions
+                .get(&sub_id)
+                .is_some_and(|sub| {
+                    sub.is_live()
+                        && sub.expires_at > now
+                        && sub.delivery_mode == DeliveryMode::Managed
+                        && sub.url_generation == url_gen
+                        && sub.digest_bytes() == digest
+                })
+        });
     }
 
     pub fn backup(&self) -> Backup {
@@ -228,6 +523,61 @@ impl App {
             .reconcile(&mut proposed.federation, self.config.lease_secs)?;
         self.database.write(&proposed)?;
         self.data = proposed;
+        self.best_effort_purge_inactive_vault();
+        Ok(result)
+    }
+
+    fn mutate_with_vault_stage<T>(
+        &mut self,
+        change: impl FnOnce(
+            &Config,
+            &mut Data,
+        ) -> Result<(
+            T,
+            Option<(Uuid, u64, [u8; 32], Zeroizing<String>, Option<u64>)>,
+        )>,
+    ) -> Result<T> {
+        let mut proposed = self.data.clone();
+        let (result, stage) = change(&self.config, &mut proposed)?;
+        proposed
+            .accounts
+            .reconcile(&mut proposed.federation, self.config.lease_secs)?;
+        if let Some((sub_id, new_gen, digest, ref token, _)) = stage {
+            self.vault.seal_stage(sub_id, new_gen, digest, token)?;
+            if self.config.delivery_schema.is_none() {
+                let mut next_cfg = self.config.clone();
+                next_cfg.mark_delivery_schema_active();
+                if let Err(err) = self.persist_config(next_cfg) {
+                    let _ = self.vault.prune_entry(sub_id, new_gen);
+                    return Err(err);
+                }
+            }
+            #[cfg(feature = "test-crash-barrier")]
+            if let Ok(barrier) = std::env::var("FTLNAV_TEST_CRASH_AFTER_VAULT_STAGE")
+                && !barrier.is_empty()
+            {
+                let _ = std::fs::write(&barrier, format!("{sub_id}:{new_gen}"));
+                std::process::exit(91);
+            }
+        }
+        if let Err(err) = self.database.write(&proposed) {
+            if let Some((sub_id, new_gen, _, _, _)) = stage {
+                let _ = self.vault.prune_entry(sub_id, new_gen);
+            }
+            return Err(err);
+        }
+        self.data = proposed;
+        #[cfg(feature = "test-crash-barrier")]
+        if let Ok(barrier) = std::env::var("FTLNAV_TEST_CRASH_AFTER_DB_COMMIT")
+            && !barrier.is_empty()
+        {
+            let _ = std::fs::write(&barrier, b"committed");
+            std::process::exit(92);
+        }
+        if let Some((sub_id, _, _, _, Some(old_gen))) = stage {
+            let _ = self.vault.prune_entry(sub_id, old_gen);
+        }
+        self.best_effort_purge_inactive_vault();
         Ok(result)
     }
 
@@ -355,7 +705,11 @@ impl App {
     pub fn admin(&mut self, operation: Command) -> Result<Value> {
         match operation {
             Command::Status => Ok(json!({"service":"running", "hub_id": self.config.hub_id, "name": self.config.name,
-                "origin": self.config.origin, "probe_configured":self.config.fallback_probe.is_some(), "users": self.data.accounts.users.len(),
+                "origin": self.config.origin, "probe_configured":self.config.fallback_probe.is_some(),
+                "delivery_mode": self.config.effective_delivery_mode(),
+                "vault_status": self.vault.status().as_str(),
+                "vault_error": self.vault.error(),
+                "users": self.data.accounts.users.len(),
                 "devices": self.data.accounts.devices.len(), "subscriptions": self.data.accounts.subscriptions.len()})),
             Command::Backup => Ok(serde_json::to_value(self.backup())?),
             Command::PolicyDefault => Ok(json!({"default_policy":self.config.default_policy})),
@@ -400,26 +754,230 @@ impl App {
                 Ok(json!({"id":id,"deleted":delete && confirmed,"new_authentication_revocation_confirmed":confirmed}))
             }),
             Command::SubList => Ok(json!(self.data.accounts.subscriptions.values().map(|sub| {
-                public_subscription(sub, &self.data.federation)
+                let mut row = public_subscription(sub, &self.data.federation);
+                let meta = self.subscription_delivery_meta(sub, federation::now());
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("url_generation".into(), json!(sub.url_generation));
+                    obj.insert("delivery_mode".into(), json!(sub.delivery_mode));
+                    obj.insert("delivery_status".into(), json!(meta.delivery_status));
+                    obj.insert("can_reveal".into(), json!(meta.can_reveal));
+                    obj.insert("can_import".into(), json!(meta.can_import));
+                    obj.insert("publication_status".into(), json!(meta.publication_status));
+                    obj.insert("published".into(), json!(meta.published_count));
+                    obj.insert("expected".into(), json!(meta.expected_count));
+                }
+                row
             }).collect::<Vec<_>>())),
             Command::RuleTask { .. } => unreachable!("rule tasks run outside the Hub transaction"),
             Command::ExportSubscription { id, url, yaml } => {
-                let secret = url.strip_prefix(&self.config.origin)
-                    .and_then(|part| part.strip_prefix("/s/"))
-                    .context("protected link belongs to another origin")?;
-                let sub = self.data.accounts.find(secret, federation::now())
-                    .filter(|s| s.id == id).context("link does not match an active subscription")?;
-                let count = sub.nodes(&self.data.federation, federation::now()).len();
-                let ready = count > 0 && count == sub.scope.len()
-                    && rules::current(self.database.root())?.is_some();
-                let mut receipt = json!({"subscription_id":id,"published":count,
-                    "expected":sub.scope.len(),"ready":ready});
-                if yaml && ready {
-                    receipt["snapshot"] = Value::String(self.profile(secret)?);
+                let revealed = self.verify_holder_export(id, &url, None, yaml)?;
+                let mut receipt = json!({
+                    "subscription_id": revealed.subscription_id,
+                    "url_generation": revealed.url_generation,
+                    "published": revealed.published,
+                    "expected": revealed.expected,
+                    "ready": revealed.ready,
+                    "publication_status": revealed.publication_status,
+                });
+                if let Some(snapshot) = revealed.yaml {
+                    receipt["snapshot"] = Value::String(snapshot.to_string());
                 }
                 Ok(receipt)
             }
-            Command::Onboard { user, user_name, device, device_name, mut profile } => self.mutate(|config, data| {
+            Command::RevealSubscription {
+                id,
+                expected_url_generation,
+                yaml,
+            } => {
+                let revealed = self.reveal_managed(id, expected_url_generation, yaml)?;
+                let mut receipt = json!({
+                    "subscription_id": revealed.subscription_id,
+                    "url_generation": revealed.url_generation,
+                    "url": &*revealed.url,
+                    "published": revealed.published,
+                    "expected": revealed.expected,
+                    "ready": revealed.ready,
+                    "publication_status": revealed.publication_status,
+                });
+                if let Some(snapshot) = revealed.yaml {
+                    receipt["snapshot"] = Value::String(snapshot.to_string());
+                }
+                Ok(receipt)
+            }
+            Command::ImportSubscriptionDelivery { id, url } => {
+                let token = self.strict_parse_subscription_url(&url)?;
+                let now = federation::now();
+                let (url_generation, digest) = {
+                    let sub = self
+                        .data
+                        .accounts
+                        .subscriptions
+                        .get(&id)
+                        .context("unknown subscription")?;
+                    ensure!(
+                        !matches!(sub.phase, Phase::Revoked | Phase::Deleted),
+                        "cannot import a revoked or deleted subscription"
+                    );
+                    ensure!(sub.expires_at > now, "cannot import an expired subscription");
+                    ensure!(
+                        sub.phase == Phase::Active && self.data.accounts.device_enabled(sub.device),
+                        "subscription, logical device, or user access must be active before importing"
+                    );
+                    ensure!(
+                        sub.matches_token(&token),
+                        "provided subscription URL does not match this subscription"
+                    );
+                    (sub.url_generation, sub.digest_bytes())
+                };
+                self.mutate_with_vault_stage(|_, data| {
+                    let sub = data
+                        .accounts
+                        .subscriptions
+                        .get_mut(&id)
+                        .context("unknown subscription")?;
+                    let prev_mode = sub.delivery_mode;
+                    sub.delivery_mode = DeliveryMode::Managed;
+                    Ok((
+                        json!({
+                            "subscription_id": id,
+                            "url_generation": url_generation,
+                            "delivery_mode_from": prev_mode,
+                            "delivery_mode": DeliveryMode::Managed,
+                            "delivery_status": "managed",
+                            "rotates_url": false,
+                        }),
+                        Some((id, url_generation, digest, token, None)),
+                    ))
+                })
+            }
+            Command::GetDeliveryStatus => {
+                let now = federation::now();
+                let mut counts = BTreeMap::new();
+                for sub in self.data.accounts.subscriptions.values() {
+                    let meta = self.subscription_delivery_meta(sub, now);
+                    *counts.entry(meta.delivery_status).or_insert(0usize) += 1;
+                }
+                Ok(json!({
+                    "default_mode": self.config.effective_delivery_mode(),
+                    "vault_status": self.vault.status().as_str(),
+                    "vault_error": self.vault.error(),
+                    "delivery_schema": self.config.delivery_schema,
+                    "subscription_counts": counts,
+                }))
+            }
+            Command::SetDeliveryMode {
+                subscription_id,
+                mode,
+                purge_existing,
+            } => {
+                if let Some(id) = subscription_id {
+                    ensure!(
+                        !purge_existing,
+                        "purge_existing is only valid for instance-level digest_only mode changes"
+                    );
+                    let prev_mode = self
+                        .data
+                        .accounts
+                        .subscriptions
+                        .get(&id)
+                        .context("unknown subscription")?
+                        .delivery_mode;
+                    if mode == DeliveryMode::Managed {
+                        if self.vault.status() == VaultStatus::Unavailable {
+                            bail!(
+                                "delivery vault is unavailable ({}); repair or rekey before enabling managed custody",
+                                self.vault.error().unwrap_or("vault_unavailable")
+                            );
+                        }
+                        self.vault.ensure_initialized()?;
+                        if self.config.delivery_schema.is_none() {
+                            let mut next_cfg = self.config.clone();
+                            next_cfg.mark_delivery_schema_active();
+                            self.persist_config(next_cfg)?;
+                        }
+                    }
+                    self.mutate(|_, data| {
+                        let sub = data
+                            .accounts
+                            .subscriptions
+                            .get_mut(&id)
+                            .context("unknown subscription")?;
+                        ensure!(
+                            sub.is_live() && sub.expires_at > federation::now(),
+                            "subscription is terminal or expired"
+                        );
+                        sub.delivery_mode = mode;
+                        Ok(())
+                    })?;
+                    if mode == DeliveryMode::DigestOnly {
+                        let _ = self.vault.purge_subscription(id);
+                    }
+                    let sub = &self.data.accounts.subscriptions[&id];
+                    let meta = self.subscription_delivery_meta(sub, federation::now());
+                    Ok(json!({
+                        "scope": "subscription",
+                        "subscription_id": id,
+                        "delivery_mode_from": prev_mode,
+                        "delivery_mode": mode,
+                        "delivery_status": meta.delivery_status,
+                        "rotates_url": false,
+                    }))
+                } else {
+                    ensure!(
+                        !purge_existing || mode == DeliveryMode::DigestOnly,
+                        "purge_existing is only valid when switching instance default to digest_only"
+                    );
+                    let prev_mode = self.config.effective_delivery_mode();
+                    if mode == DeliveryMode::Managed {
+                        self.vault.ensure_initialized()?;
+                    }
+                    let mut purged_count = 0usize;
+                    if mode == DeliveryMode::DigestOnly && purge_existing {
+                        let ids: Vec<Uuid> = self
+                            .data
+                            .accounts
+                            .subscriptions
+                            .values()
+                            .filter(|s| s.delivery_mode == DeliveryMode::Managed)
+                            .map(|s| s.id)
+                            .collect();
+                        purged_count = ids.len();
+                        if !ids.is_empty() {
+                            self.mutate(|_, data| {
+                                for id in &ids {
+                                    if let Some(sub) = data.accounts.subscriptions.get_mut(id) {
+                                        sub.delivery_mode = DeliveryMode::DigestOnly;
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                            for id in ids {
+                                let _ = self.vault.purge_subscription(id);
+                            }
+                        }
+                    }
+                    let any_managed = self
+                        .data
+                        .accounts
+                        .subscriptions
+                        .values()
+                        .any(|s| s.delivery_mode == DeliveryMode::Managed);
+                    let vault_active =
+                        self.vault.status() != VaultStatus::NotInitialized || any_managed;
+                    let mut next_cfg = self.config.clone();
+                    next_cfg.set_delivery_mode(mode, vault_active);
+                    self.persist_config(next_cfg)?;
+                    Ok(json!({
+                        "scope": "instance",
+                        "delivery_mode_from": prev_mode,
+                        "delivery_mode": self.config.effective_delivery_mode(),
+                        "vault_status": self.vault.status().as_str(),
+                        "purged_subscriptions": purged_count,
+                        "rotates_url": false,
+                    }))
+                }
+            }
+            Command::Onboard { user, user_name, device, device_name, mut profile } => self.mutate_with_vault_stage(|config, data| {
                 use subscriptions::Scope;
                 let selected = profile.scope.as_ref().context("select at least one endpoint")?;
                 let available = data.federation.catalog().into_iter()
@@ -456,15 +1014,27 @@ impl App {
                 };
                 profile.policy=Some(profile.policy.unwrap_or(config.default_policy));
                 require_group_probe(config,&profile)?;
-                let (id,token)=accounts.create(&data.federation,device_id,profile)?;
-                Ok(json!({"user_id":user_id,"device_id":device_id,"subscription_id":id,
-                    "url":format!("{}/s/{}",config.origin,token.0)}))
+                let mode = config.effective_delivery_mode();
+                let (id,token)=accounts.create_with_mode(&data.federation,device_id,profile,mode)?;
+                let sub = &accounts.subscriptions[&id];
+                let stage = (mode == DeliveryMode::Managed).then(|| {
+                    (id, sub.url_generation, sub.digest_bytes(), Zeroizing::new(token.0.clone()), None)
+                });
+                Ok((json!({"user_id":user_id,"device_id":device_id,"subscription_id":id,
+                    "url_generation": sub.url_generation, "delivery_mode": mode,
+                    "url":format!("{}/s/{}",config.origin,token.0)}), stage))
             }),
-            Command::SubCreate { device, mut profile } => self.mutate(|config, data| {
+            Command::SubCreate { device, mut profile } => self.mutate_with_vault_stage(|config, data| {
                 profile.policy = Some(profile.policy.unwrap_or(config.default_policy));
                 require_group_probe(config, &profile)?;
-                let (id, token) = data.accounts.create(&data.federation, device, profile)?;
-                Ok(json!({"subscription_id": id, "url": format!("{}/s/{}", config.origin, token.0)}))
+                let mode = config.effective_delivery_mode();
+                let (id, token) = data.accounts.create_with_mode(&data.federation, device, profile, mode)?;
+                let sub = &data.accounts.subscriptions[&id];
+                let stage = (mode == DeliveryMode::Managed).then(|| {
+                    (id, sub.url_generation, sub.digest_bytes(), Zeroizing::new(token.0.clone()), None)
+                });
+                Ok((json!({"subscription_id": id, "url_generation": sub.url_generation, "delivery_mode": mode,
+                    "url": format!("{}/s/{}", config.origin, token.0)}), stage))
             }),
             Command::SubEdit { id, profile } => self.mutate(|config, data| {
                 require_group_probe(config, &profile)?;
@@ -479,9 +1049,18 @@ impl App {
                 sub.transition(phase)?;
                 Ok(public_subscription(sub, &data.federation))
             }),
-            Command::SubRotateUrl { id } => self.mutate(|config, data| {
-                let token = data.accounts.subscriptions.get_mut(&id).context("unknown subscription")?.rotate_url()?;
-                Ok(json!({"subscription_id": id, "url": format!("{}/s/{}", config.origin, token.0)}))
+            Command::SubRotateUrl { id } => self.mutate_with_vault_stage(|config, data| {
+                let sub = data.accounts.subscriptions.get_mut(&id).context("unknown subscription")?;
+                let old_gen = sub.url_generation;
+                let mode = sub.delivery_mode;
+                let token = sub.rotate_url()?;
+                let new_gen = sub.url_generation;
+                let digest = sub.digest_bytes();
+                let stage = (mode == DeliveryMode::Managed).then(|| {
+                    (id, new_gen, digest, Zeroizing::new(token.0.clone()), Some(old_gen))
+                });
+                Ok((json!({"subscription_id": id, "url_generation": new_gen, "delivery_mode": mode,
+                    "url": format!("{}/s/{}", config.origin, token.0)}), stage))
             }),
             Command::SubRotateCredentials { id } => self.mutate(|_, data| {
                 let sub = data.accounts.subscriptions.get_mut(&id).context("unknown subscription")?;
@@ -520,6 +1099,29 @@ fn require_group_probe(config: &Config, profile: &ProfileEdit) -> Result<()> {
         "configure a controlled HTTPS fallback probe before adding automatic groups"
     );
     Ok(())
+}
+
+pub(crate) struct DeliveryMeta {
+    pub delivery_status: &'static str,
+    pub delivery_blocked_reason: Option<&'static str>,
+    pub can_reveal: bool,
+    pub can_import: bool,
+    pub publication_status: &'static str,
+    pub published_count: usize,
+    pub expected_count: usize,
+    pub rules_ready: bool,
+}
+
+pub(crate) struct RevealedDelivery {
+    pub subscription_id: Uuid,
+    pub url_generation: u64,
+    pub digest_hex: String,
+    pub url: Zeroizing<String>,
+    pub yaml: Option<Zeroizing<String>>,
+    pub publication_status: &'static str,
+    pub published: usize,
+    pub expected: usize,
+    pub ready: bool,
 }
 
 fn not_found() -> WireError {

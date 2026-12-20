@@ -1,10 +1,11 @@
 use crate::{
     app::{Backup, Command},
-    config::{Config, InitArgs},
+    config::{Config, DeliveryMode, InitArgs},
     policy::{GroupSpec, Override, PolicyName},
     service, store,
     subscriptions::{Phase, ProfileEdit, Scope},
     terminal,
+    vault::Vault,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -75,6 +76,8 @@ enum Action {
         #[command(subcommand)]
         action: Option<UserAction>,
     },
+    /// Quick connect an existing or new device / 接入设备或获取订阅 (TTY)
+    Connect,
     /// Connect a device and save a private link (TTY) / 接入设备并保存私有链接
     Onboard,
     /// Manage per-device subscriptions.
@@ -157,6 +160,12 @@ pub(crate) struct InitFlags {
     lease_secs: Option<u64>,
     #[arg(long)]
     pub(crate) default_policy: Option<PolicyName>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Subscription URL custody mode: digest-only (legacy default) or managed (auto per-instance AEAD vault)"
+    )]
+    pub(crate) delivery_mode: Option<DeliveryMode>,
     #[arg(
         long,
         help = "Optional controlled HTTPS endpoint for the client fallback group"
@@ -274,15 +283,66 @@ impl From<ProfileFlags> for ProfileEdit {
 }
 
 #[derive(Subcommand)]
+enum DeliveryModeAction {
+    /// Inspect Hub default delivery mode and vault status
+    Get,
+    /// Explicitly change instance default or per-subscription delivery mode
+    Set {
+        #[arg(long, value_enum)]
+        mode: DeliveryMode,
+        #[arg(long)]
+        subscription: Option<Uuid>,
+        #[arg(
+            long,
+            help = "When switching instance to digest-only, purge existing managed ciphertexts"
+        )]
+        purge_existing: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SubAction {
     List,
     /// Open the original ID prompt (TTY) / 使用原有 ID 菜单
     Legacy,
-    /// Export a link, YAML snapshot or QR PNG / 导出链接、YAML 快照或二维码
-    Export {
+    /// Display a scannable terminal QR or save a private QR PNG / 显示终端二维码或保存 PNG
+    Qr {
+        /// Subscription UUID or unique device/user name (interactive picker if omitted)
+        selector: Option<String>,
+        #[arg(
+            long,
+            help = "Optional existing protected URL file (for digest-only subscriptions)"
+        )]
+        url_file: Option<PathBuf>,
+        #[arg(long, help = "Save a private 0600 QR PNG to a new path")]
+        output: Option<PathBuf>,
+    },
+    /// Losslessly import an existing protected URL file into Hub managed custody / 无损导入已有订阅链接
+    Import {
         id: Uuid,
         #[arg(long)]
         url_file: PathBuf,
+    },
+    /// View or explicitly change subscription URL custody mode / 查看或切换订阅托管模式
+    DeliveryMode {
+        #[command(subcommand)]
+        action: Option<DeliveryModeAction>,
+    },
+    /// Inspect delivery vault status / 查看交付保险库状态
+    VaultStatus,
+    /// Offline controlled forward recovery when master key is lost/corrupt (archives old vault)
+    VaultRekey {
+        #[arg(long)]
+        confirm_rebuild: bool,
+    },
+    /// Export a link, YAML snapshot or QR PNG / 导出链接、YAML 快照或二维码
+    Export {
+        id: Uuid,
+        #[arg(
+            long,
+            help = "Protected URL file (optional when subscription uses managed custody)"
+        )]
+        url_file: Option<PathBuf>,
         #[arg(long, value_enum)]
         format: delivery::Format,
         #[arg(long)]
@@ -399,6 +459,7 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             None | Some(terminal::MenuAction::Quit) => return Ok(None),
             Some(terminal::MenuAction::Init) => Action::Init(InitFlags::default()),
             Some(terminal::MenuAction::Status) => Action::Status,
+            Some(terminal::MenuAction::Connect) => Action::Connect,
             Some(terminal::MenuAction::Onboard) => Action::Onboard,
             Some(terminal::MenuAction::Outpost) => Action::Outpost { action: None },
             Some(terminal::MenuAction::User) => Action::User { action: None },
@@ -446,7 +507,11 @@ async fn execute(options: Options) -> Result<Option<Value>> {
         Action::Doctor => {
             let config: Config = store::load_private(root, "instance.json")?;
             config.verify_identity().await?;
+            let vault = Vault::open(root, config.hub_id);
             json!({"configuration":"valid","hub_id":config.hub_id,"origin":config.origin,
+                "delivery_mode": config.effective_delivery_mode(),
+                "vault_status": vault.status().as_str(),
+                "vault_error": vault.error(),
                 "runtime":root.join("admin.sock").exists()})
         }
         Action::Policy { action } => match action.unwrap_or(PolicyAction::List) {
@@ -491,6 +556,10 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             };
             user(root, action).await?
         }
+        Action::Connect => {
+            ensure!(prompt, "connect requires an interactive terminal");
+            return guided::connect(root).await;
+        }
         Action::Onboard => {
             ensure!(prompt, "onboard requires an interactive terminal");
             return guided::onboard(root).await;
@@ -498,6 +567,35 @@ async fn execute(options: Options) -> Result<Option<Value>> {
         Action::Sub { action } => {
             let action = match action {
                 None if prompt => return guided::manage(root).await,
+                Some(SubAction::Qr {
+                    selector,
+                    url_file,
+                    output,
+                }) => {
+                    let Some(id) =
+                        guided::resolve_subscription(root, selector.as_deref(), prompt).await?
+                    else {
+                        return Ok(None);
+                    };
+                    let res =
+                        delivery::qr_command(root, id, url_file.as_deref(), output.as_deref())
+                            .await?;
+                    return Ok(Some(res));
+                }
+                Some(SubAction::VaultRekey { confirm_rebuild }) => {
+                    ensure!(
+                        confirm_rebuild,
+                        "pass --confirm-rebuild to acknowledge archiving unreadable vault files and generating a new key"
+                    );
+                    ensure!(
+                        !root.join("admin.sock").try_exists()?,
+                        "stop the Hub service before running offline vault-rekey"
+                    );
+                    let _lock = store::service_lock(root)?;
+                    let config: Config = store::load_private(root, "instance.json")?;
+                    let res = Vault::rekey_offline(root, config.hub_id)?;
+                    return Ok(Some(res));
+                }
                 Some(SubAction::Legacy) => {
                     ensure!(prompt, "legacy menu requires an interactive terminal");
                     let Some(action) = guided_sub()? else {
@@ -796,13 +894,45 @@ async fn user(root: &Path, action: UserAction) -> Result<Value> {
 async fn subscription(root: &Path, action: SubAction) -> Result<Value> {
     let command = match action {
         SubAction::List => Command::SubList,
-        SubAction::Legacy => unreachable!("handled before dispatch"),
+        SubAction::Legacy | SubAction::Qr { .. } | SubAction::VaultRekey { .. } => {
+            unreachable!("handled before dispatch")
+        }
+        SubAction::Import { id, url_file } => {
+            return delivery::import_holder(root, id, &url_file).await;
+        }
+        SubAction::DeliveryMode { action } => match action.unwrap_or(DeliveryModeAction::Get) {
+            DeliveryModeAction::Get => Command::GetDeliveryStatus,
+            DeliveryModeAction::Set {
+                mode,
+                subscription,
+                purge_existing,
+            } => Command::SetDeliveryMode {
+                subscription_id: subscription,
+                mode,
+                purge_existing,
+            },
+        },
+        SubAction::VaultStatus => {
+            if root.join("admin.sock").try_exists()? {
+                Command::GetDeliveryStatus
+            } else {
+                let config: Config = store::load_private(root, "instance.json")?;
+                let vault = Vault::open(root, config.hub_id);
+                return Ok(json!({
+                    "service": "stopped",
+                    "default_mode": config.effective_delivery_mode(),
+                    "vault_status": vault.status().as_str(),
+                    "vault_error": vault.error(),
+                    "delivery_schema": config.delivery_schema,
+                }));
+            }
+        }
         SubAction::Export {
             id,
             url_file,
             format,
             output,
-        } => return delivery::export(root, id, &url_file, format, &output).await,
+        } => return delivery::export(root, id, url_file.as_deref(), format, &output).await,
         SubAction::Create {
             device,
             profile,
@@ -972,10 +1102,14 @@ async fn initialize(
         input.lease_secs.unwrap_or(ftlnav_spec::DEFAULT_LEASE_SECS),
     )?;
     config.default_policy = input.default_policy.unwrap_or_default();
+    if let Some(mode) = input.delivery_mode {
+        config.set_delivery_mode(mode, mode == DeliveryMode::Managed);
+    }
     config.set_fallback_probe(input.fallback_probe)?;
     config.verify_identity().await?;
     let preview = json!({"hub_id":config.hub_id,"name":config.name,"bind":config.bind,"origin":config.origin,
-        "lease_secs":config.lease_secs,"default_policy":config.default_policy});
+        "lease_secs":config.lease_secs,"default_policy":config.default_policy,
+        "delivery_mode":config.effective_delivery_mode()});
     establish_locked(root, &config, None)?;
     let _ = ftlnav_ops::local_admin_v2::OperationCoordinator::open(root);
     drop(lock);
@@ -1033,6 +1167,7 @@ fn establish_locked(root: &Path, config: &Config, backup: Option<Backup>) -> Res
         "this Hub is already initialized"
     );
     let mut app = crate::app::App::open(root, config.clone())?;
+    app.initialize_vault_if_managed()?;
     if let Some(backup) = backup {
         app.restore_accounts(backup)?;
     }

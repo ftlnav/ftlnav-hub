@@ -27,6 +27,25 @@ pub struct InitArgs {
     pub tls_ca: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    #[default]
+    #[value(name = "digest-only", alias = "digest_only")]
+    DigestOnly,
+    #[value(name = "managed")]
+    Managed,
+}
+
+impl DeliveryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DigestOnly => "digest_only",
+            Self::Managed => "managed",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -42,6 +61,10 @@ pub struct Config {
     pub default_policy: PolicyName,
     #[serde(default)]
     pub fallback_probe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<DeliveryMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_schema: Option<u16>,
 }
 
 pub(crate) fn https_origin(value: &str) -> Result<Url> {
@@ -88,7 +111,29 @@ impl Config {
             lease_secs,
             default_policy: PolicyName::default(),
             fallback_probe: None,
+            delivery_mode: None,
+            delivery_schema: None,
         })
+    }
+
+    pub fn effective_delivery_mode(&self) -> DeliveryMode {
+        self.delivery_mode.unwrap_or(DeliveryMode::DigestOnly)
+    }
+
+    pub fn set_delivery_mode(&mut self, mode: DeliveryMode, vault_active: bool) {
+        if mode == DeliveryMode::Managed || vault_active || self.delivery_schema.is_some() {
+            self.delivery_mode = Some(mode);
+            self.delivery_schema = Some(crate::vault::VAULT_SCHEMA_VERSION);
+        }
+    }
+
+    pub fn mark_delivery_schema_active(&mut self) {
+        if self.delivery_schema.is_none() {
+            self.delivery_schema = Some(crate::vault::VAULT_SCHEMA_VERSION);
+        }
+        if self.delivery_mode.is_none() {
+            self.delivery_mode = Some(DeliveryMode::DigestOnly);
+        }
     }
 
     pub fn set_fallback_probe(&mut self, value: Option<String>) -> Result<()> {

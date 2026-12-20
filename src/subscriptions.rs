@@ -13,6 +13,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{
+    config::DeliveryMode,
     federation::{Federation, new_token, now, token_digest},
     policy::{GroupSpec, Node, Override, PolicyName, normalize_overrides, validate_groups},
 };
@@ -99,6 +100,10 @@ pub struct Binding {
     grant: Uuid,
 }
 
+fn default_url_generation() -> u64 {
+    1
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Subscription {
     pub id: Uuid,
@@ -111,6 +116,10 @@ pub struct Subscription {
     pub expires_at: i64,
     pub phase: Phase,
     pub bindings: Vec<Binding>,
+    #[serde(default = "default_url_generation")]
+    pub url_generation: u64,
+    #[serde(default)]
+    pub delivery_mode: DeliveryMode,
     digest: [u8; 32],
 }
 
@@ -160,11 +169,22 @@ impl Accounts {
         Ok(device)
     }
 
+    #[cfg(test)]
     pub fn create(
         &mut self,
         federation: &Federation,
         device: Uuid,
         edit: ProfileEdit,
+    ) -> Result<(Uuid, Secret)> {
+        self.create_with_mode(federation, device, edit, DeliveryMode::DigestOnly)
+    }
+
+    pub fn create_with_mode(
+        &mut self,
+        federation: &Federation,
+        device: Uuid,
+        edit: ProfileEdit,
+        delivery_mode: DeliveryMode,
     ) -> Result<(Uuid, Secret)> {
         ensure!(
             self.device_enabled(device),
@@ -190,6 +210,8 @@ impl Accounts {
             expires_at: i64::MAX,
             phase: Phase::Active,
             bindings: Vec::new(),
+            url_generation: 1,
+            delivery_mode,
             digest,
         };
         if edit.scope.is_none() {
@@ -513,8 +535,20 @@ impl Binding {
 }
 
 impl Subscription {
-    fn is_active(&self, instant: i64) -> bool {
+    pub fn digest_bytes(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn matches_token(&self, token: &str) -> bool {
+        token_digest(token).is_some_and(|wanted| bool::from(self.digest.ct_eq(&wanted)))
+    }
+
+    pub fn is_active(&self, instant: i64) -> bool {
         self.phase == Phase::Active && self.expires_at > instant
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.phase.live()
     }
 
     fn require_live(&self) -> Result<()> {
@@ -576,8 +610,13 @@ impl Subscription {
 
     pub fn rotate_url(&mut self) -> Result<Secret> {
         self.require_live()?;
+        let next_gen = self
+            .url_generation
+            .checked_add(1)
+            .context("URL generation exhausted")?;
         let token = new_token()?;
         self.digest = token_digest(&token.0).context("token generation failed")?;
+        self.url_generation = next_gen;
         Ok(token)
     }
 

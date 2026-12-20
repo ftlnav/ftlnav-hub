@@ -147,6 +147,49 @@ impl Drop for Output {
 fn code(url: &str) -> Result<QrCode> {
     QrCode::new(url.as_bytes()).map_err(|_| anyhow::anyhow!("link exceeds QR capacity"))
 }
+
+pub(crate) const QR_QUIET_ZONE_MODULES: usize = 4;
+
+/// Renders a Unicode Dense1x2 terminal QR code with an explicit 4-module light
+/// quiet zone on all four sides (matching ISO/IEC 18004 and PNG output).
+/// Returns `(lines, total_columns_in_modules, quiet_zone_modules)`.
+pub(crate) fn render_terminal_qr(url: &str) -> Result<(Vec<String>, usize, usize)> {
+    let image = code(url)?;
+    let w = image.width();
+    let q = QR_QUIET_ZONE_MODULES;
+    let total = w + q * 2;
+    let is_dark = |x: usize, y: usize| -> bool {
+        if x < q || y < q || x >= q + w || y >= q + w {
+            false
+        } else {
+            image[(x - q, y - q)] == Color::Dark
+        }
+    };
+    let mut lines = Vec::with_capacity(total.div_ceil(2));
+    let mut y = 0usize;
+    while y < total {
+        let mut row = String::with_capacity(total);
+        for x in 0..total {
+            let top = is_dark(x, y);
+            let bot = if y + 1 < total {
+                is_dark(x, y + 1)
+            } else {
+                false
+            };
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            row.push(ch);
+        }
+        lines.push(row);
+        y += 2;
+    }
+    Ok((lines, total, q))
+}
+
 fn png(url: &str) -> Result<Vec<u8>> {
     let qr = code(url)?;
     let side = (qr.width() + 8) * 8;
@@ -171,11 +214,11 @@ fn png(url: &str) -> Result<Vec<u8>> {
 
 fn warn() {
     ui::info(t(
-        "A link or QR gives reusable bearer access. Keep it private. YAML includes credentials and rule URLs; the full snapshot does not refresh.",
-        "链接和二维码均可重复使用，请勿外传。YAML 含凭据和规则链接，整份快照不会自动刷新。",
+        "A link or QR gives reusable bearer access. Keep it private. Terminal scrollback or screen recording may retain displayed output. YAML is a static snapshot (credentials + rule URLs; does not auto-refresh).",
+        "链接和二维码均可重复使用，请勿外传；终端滚屏或录屏可能留存显示内容。YAML 属于静态快照（含凭据与规则链接，不会自动刷新）。",
     ));
 }
-fn show(url: &str, qr: bool) -> Result<()> {
+pub(super) fn show(url: &str, qr: bool) -> Result<()> {
     ensure!(
         terminal::interactive(),
         "a private interactive terminal is required"
@@ -192,7 +235,7 @@ fn show(url: &str, qr: bool) -> Result<()> {
         ui::info(url);
         return Ok(());
     }
-    let image = code(url)?;
+    let (lines, total_cols, _quiet) = render_terminal_qr(url)?;
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -201,20 +244,16 @@ fn show(url: &str, qr: bool) -> Result<()> {
     };
     // SAFETY: size is writable and has the layout required by TIOCGWINSZ.
     let ok = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) };
-    if ok != 0 || usize::from(size.ws_col) < image.width() + 12 {
+    if ok != 0 || usize::from(size.ws_col) < total_cols + 6 {
         ui::info(t(
-            "Terminal too narrow. Save a private QR PNG instead.",
-            "终端过窄，请改用私有二维码 PNG 文件。",
+            "Terminal too narrow for a scannable QR with 4-module quiet zone. Save a private QR PNG instead.",
+            "终端过窄，无法容纳含 4 模块静区的可扫二维码，请改用私有二维码 PNG 文件。",
         ));
         return Ok(());
     }
-    let text = image
-        .render::<qrcode::render::unicode::Dense1x2>()
-        .quiet_zone(true)
-        .build();
     let mut out = std::io::stderr().lock();
     let color = std::env::var_os("NO_COLOR").is_none();
-    for row in text.lines() {
+    for row in lines {
         if color {
             writeln!(out, "│  \x1b[30;107m{row}\x1b[0m")?
         } else {
@@ -342,19 +381,85 @@ fn encode(format: Format, url: &str, receipt: &mut Value) -> Result<Vec<u8>> {
     }
 }
 
+pub(super) async fn import_holder(root: &Path, id: Uuid, source: &Path) -> Result<Value> {
+    let url = Destination::checked(source)?.read()?;
+    service::call(root, Command::ImportSubscriptionDelivery { id, url }).await
+}
+
+pub(super) async fn reveal_managed_url(
+    root: &Path,
+    id: Uuid,
+    yaml: bool,
+) -> Result<(String, Value)> {
+    let mut receipt = service::call(
+        root,
+        Command::RevealSubscription {
+            id,
+            expected_url_generation: None,
+            yaml,
+        },
+    )
+    .await?;
+    let url = receipt
+        .as_object_mut()
+        .and_then(|o| o.remove("url"))
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .context("missing managed subscription link")?;
+    Ok((url, receipt))
+}
+
 pub(super) async fn export(
     root: &Path,
     id: Uuid,
-    source: &Path,
+    source: Option<&Path>,
     format: Format,
     path: &Path,
 ) -> Result<Value> {
-    let url = Destination::checked(source)?.read()?;
     let output = Output::prepare(path)?;
-    let mut receipt = validate(root, id, &url, format == Format::Yaml).await?;
+    let (url, mut receipt) = match source {
+        Some(src) => {
+            let url = Destination::checked(src)?.read()?;
+            let receipt = validate(root, id, &url, format == Format::Yaml).await?;
+            (url, receipt)
+        }
+        None => reveal_managed_url(root, id, format == Format::Yaml).await?,
+    };
     let data = encode(format, &url, &mut receipt)?;
     output.publish(&data)?;
     receipt["output"] = json!(path);
+    receipt["format"] = json!(match format {
+        Format::Url => "url",
+        Format::Yaml => "yaml",
+        Format::Qr => "qr",
+    });
+    if format == Format::Yaml {
+        receipt["static_snapshot"] = json!(true);
+    }
+    Ok(receipt)
+}
+
+pub(super) async fn qr_command(
+    root: &Path,
+    id: Uuid,
+    source: Option<&Path>,
+    output_png: Option<&Path>,
+) -> Result<Value> {
+    if let Some(out_path) = output_png {
+        return export(root, id, source, Format::Qr, out_path).await;
+    }
+    ensure!(
+        terminal::interactive(),
+        "a private interactive terminal is required for terminal QR; pass --output <private-png-path> in non-interactive mode"
+    );
+    let (url, receipt) = match source {
+        Some(src) => {
+            let url = Destination::checked(src)?.read()?;
+            let receipt = validate(root, id, &url, false).await?;
+            (url, receipt)
+        }
+        None => reveal_managed_url(root, id, false).await?,
+    };
+    show(&url, true)?;
     Ok(receipt)
 }
 
@@ -424,12 +529,82 @@ pub(super) async fn issue(root: &Path, command: Command, plan: Plan) -> Result<V
     Ok(receipt)
 }
 
-pub(super) async fn existing(root: &Path, id: Uuid) -> Result<Option<Value>> {
+pub(super) async fn existing(
+    root: &Path,
+    id: Uuid,
+    delivery_status: &str,
+) -> Result<Option<Value>> {
     warn();
-    ui::info(t(
-        "The Hub retains only a digest. If the link is lost, review and approve URL rotation separately.",
-        "Hub 仅保存摘要。原链接丢失时，请另行审核并确认轮换地址。",
-    ));
+    if delivery_status == "managed" {
+        let Some(choice) = ui::choose(
+            t("Deliver managed subscription", "交付受保护托管订阅"),
+            &[
+                ("scan", "Show terminal QR", "在本终端显示二维码"),
+                ("show", "Reveal link on this terminal", "在本终端查看链接"),
+                ("qr", "Save QR PNG", "保存二维码 PNG"),
+                ("yaml", "Save static YAML snapshot", "保存静态 YAML 快照"),
+                ("url", "Save protected link file", "另存私有链接文件"),
+            ],
+        )?
+        else {
+            return Ok(None);
+        };
+        if matches!(choice, "show" | "scan") {
+            let (url, receipt) = reveal_managed_url(root, id, false).await?;
+            show(&url, choice == "scan")?;
+            return Ok(Some(receipt));
+        }
+        let Some(output) = ui::input(t("New private export file", "新建私有导出文件"), "", true)?
+        else {
+            return Ok(None);
+        };
+        let kind = match choice {
+            "qr" => Format::Qr,
+            "yaml" => Format::Yaml,
+            _ => Format::Url,
+        };
+        return export(root, id, None, kind, Path::new(&output))
+            .await
+            .map(Some);
+    }
+
+    if delivery_status == "unavailable" {
+        ui::info(t(
+            "Hub delivery vault is unavailable. Check 'ftlnav-hub sub vault-status' or run offline 'sub vault-rekey --confirm-rebuild'. You can still deliver using an existing protected URL file.",
+            "Hub 交付保险库暂不可用，请执行 'ftlnav-hub sub vault-status' 排查，或停服执行 'sub vault-rekey --confirm-rebuild'；您仍可使用既有私有链接文件交付。",
+        ));
+    } else {
+        ui::info(t(
+            "Original URL is not held in Hub managed custody. Import your existing protected URL file (no rotation), deliver from that file, or return to approve URL rotation separately.",
+            "原链接未托管在 Hub 中。可无损导入已有私有链接文件（不轮换地址）、直接用该文件交付，或返回另行审批轮换地址。",
+        ));
+    }
+    let Some(mode) = ui::choose(
+        t("How would you like to proceed?", "请选择处理方式"),
+        &[
+            (
+                "import",
+                "Import existing protected URL file into Hub managed custody (no rotation)",
+                "导入现有私有链接文件到 Hub 托管（不轮换地址）",
+            ),
+            (
+                "file",
+                "Deliver once from an existing protected URL file",
+                "从现有私有链接文件单次交付",
+            ),
+            (
+                "back",
+                "Back (original URL lost? approve URL rotation explicitly)",
+                "返回（原链接遗失请另行审批轮换地址）",
+            ),
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    if mode == "back" {
+        return Ok(None);
+    }
     let Some(path) = ui::input(
         t("Existing private link file", "现有私有链接文件"),
         "",
@@ -439,6 +614,9 @@ pub(super) async fn existing(root: &Path, id: Uuid) -> Result<Option<Value>> {
         return Ok(None);
     };
     let source = Path::new(&path);
+    if mode == "import" {
+        return import_holder(root, id, source).await.map(Some);
+    }
     let Some(choice) = ui::choose(
         t("Deliver existing access", "交付现有订阅"),
         &[
@@ -447,7 +625,7 @@ pub(super) async fn existing(root: &Path, id: Uuid) -> Result<Option<Value>> {
                 "Save another protected link file",
                 "另存私有链接文件",
             ),
-            ("yaml", "Save YAML snapshot", "保存 YAML 快照"),
+            ("yaml", "Save static YAML snapshot", "保存静态 YAML 快照"),
             ("qr", "Save QR PNG", "保存二维码 PNG"),
             ("show", "Reveal link on this terminal", "在本终端查看链接"),
             ("scan", "Show terminal QR", "在本终端显示二维码"),
@@ -471,7 +649,7 @@ pub(super) async fn existing(root: &Path, id: Uuid) -> Result<Option<Value>> {
         "yaml" => Format::Yaml,
         _ => Format::Url,
     };
-    export(root, id, source, kind, Path::new(&output))
+    export(root, id, Some(source), kind, Path::new(&output))
         .await
         .map(Some)
 }
@@ -511,6 +689,25 @@ mod tests {
             fs::remove_file(f)?;
         }
         fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_qr_has_explicit_four_module_quiet_zone() -> Result<()> {
+        let url = "https://hub.example.test/s/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (lines, total_cols, quiet) = render_terminal_qr(url)?;
+        assert_eq!(quiet, 4);
+        assert!(lines.len() >= 10);
+        // Top 2 dense rows cover module rows 0..4 (all light = spaces).
+        assert!(lines[0].chars().all(|c| c == ' '));
+        assert!(lines[1].chars().all(|c| c == ' '));
+        // Left and right 4 columns of every row are light spaces.
+        for row in &lines {
+            let chars: Vec<char> = row.chars().collect();
+            assert_eq!(chars.len(), total_cols);
+            assert!(chars[..4].iter().all(|c| *c == ' '));
+            assert!(chars[total_cols - 4..].iter().all(|c| *c == ' '));
+        }
         Ok(())
     }
 

@@ -16,7 +16,7 @@ Hub 使用 Rust 与 SQLite 管理用户、逻辑设备、按范围授权的订�
 
 在终端运行 `ftlnav-hub sub list`，分别查看订阅截止时间、订阅阶段和底层授权租期。已有脚本仍可使用 `--json`。可选的 Console 通过当前账户的 Unix 套接字读取 [Local Admin v1 只读快照](https://github.com/ftlnav/ftlnav-spec/blob/main/api/local-admin-v1.md)。请勿对外开放该套接字。
 
-从 `ftlnav-hub onboard` 开始。[设备接入与路由](docs/install.zh-CN.md#设备接入与路由)介绍交付、订阅编辑及规则回退。
+可从 `ftlnav-hub connect`（快速交付已有设备订阅或接入新设备）、`ftlnav-hub sub qr`（终端或 PNG 二维码）或 `ftlnav-hub onboard` 开始。支持 `digest-only`（既有升级实例默认）与可选 `managed`（自动每实例 AES-256-GCM 保险库及 `sub import` 无损导入）两种托管模式。[设备接入与路由](docs/install.zh-CN.md#设备接入与路由)介绍交付、订阅编辑及规则回退。
 
 ## 许可证
 
