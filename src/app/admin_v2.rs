@@ -89,6 +89,10 @@ impl App {
                 Method::LifecycleStatus,
                 Method::OperationsGet,
                 Method::OperationsList,
+                Method::TelemetryCapabilities,
+                Method::TelemetrySnapshot,
+                Method::TelemetrySeries,
+                Method::TelemetryEvents,
             ],
             write_actions: Action::hub_supported().to_vec(),
             controlled_cli_only: vec![
