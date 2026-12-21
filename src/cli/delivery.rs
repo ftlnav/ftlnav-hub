@@ -19,6 +19,28 @@ fn t(en: &'static str, zh: &'static str) -> &'static str {
     ui::translate(ui::locale(), en, zh)
 }
 
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, PartialEq, Eq)]
+pub(super) enum ClientTarget {
+    /// Clash / FlClash / Mihomo compatible subscription (default)
+    #[default]
+    Clash,
+    /// FTLNAV Pilot native pairing (protocol frozen in native-pairing-v1; not yet implemented)
+    Pilot,
+}
+
+pub(super) fn ensure_client_supported(client: ClientTarget) -> Result<()> {
+    match client {
+        ClientTarget::Clash => Ok(()),
+        ClientTarget::Pilot => bail!(
+            "{}",
+            t(
+                "SPEC_FROZEN_NOT_IMPLEMENTED: FTLNAV Pilot native pairing (native-pairing-v1, <origin>/pair#<base64url(JCS(invitation))>, max 2048 bytes, 600s TTL) is frozen in spec and not yet implemented. Use --client clash for Clash/FlClash/Mihomo compatible subscriptions.",
+                "SPEC_FROZEN_NOT_IMPLEMENTED：FTLNAV Pilot 原生配对协议（native-pairing-v1，<origin>/pair#<base64url(JCS(invitation))>，上限 2048 字节，600 秒有效期）已冻结但尚未实施，不会回退输出 Clash 链接或凭据。Clash/FlClash/Mihomo 客户端请使用 --client clash。",
+            )
+        ),
+    }
+}
+
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
 pub(super) enum Format {
     Url,
@@ -214,8 +236,8 @@ fn png(url: &str) -> Result<Vec<u8>> {
 
 fn warn() {
     ui::info(t(
-        "A link or QR gives reusable bearer access. Keep it private. Terminal scrollback or screen recording may retain displayed output. YAML is a static snapshot (credentials + rule URLs; does not auto-refresh).",
-        "链接和二维码均可重复使用，请勿外传；终端滚屏或录屏可能留存显示内容。YAML 属于静态快照（含凭据与规则链接，不会自动刷新）。",
+        "[Clash / FlClash / Mihomo compatible subscription] A link or QR gives reusable bearer access. Keep it private. Terminal scrollback or screen recording may retain displayed output. YAML is a static snapshot (credentials + rule URLs; does not auto-refresh). (FTLNAV Pilot native pairing is SPEC_FROZEN_NOT_IMPLEMENTED.)",
+        "[Clash / FlClash / Mihomo 兼容订阅] 链接和二维码均可重复使用，请勿外传；终端滚屏或录屏可能留存显示内容。YAML 属于静态快照（含凭据与规则链接，不会自动刷新）。（FTLNAV Pilot 原生配对协议已冻结但尚未实现。）",
     ));
 }
 pub(super) fn show(url: &str, qr: bool) -> Result<()> {

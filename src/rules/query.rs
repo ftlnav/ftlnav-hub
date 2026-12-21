@@ -292,34 +292,297 @@ pub async fn explain(
             }
         }
 
-        let mut winner = None;
-        for rule in overrides {
-            if let Some(coverage) = query.custom(&rule)? {
-                winner = Some((rule.render(), rule.action.target(), coverage));
-                break;
+        // Single authoritative evaluation producing both legacy summary fields AND
+        // ordered step-by-step trace (trace_version = 1) with active path edges.
+        let mut winner: Option<(String, &'static str, Coverage, String)> = None;
+        let mut steps: Vec<Value> = Vec::new();
+        let mut order: usize = 0;
+
+        // Stage 1: Custom overrides (canonical order: DOMAIN > DOMAIN-SUFFIX > DOMAIN-KEYWORD > IP-CIDR > IP-CIDR6)
+        if overrides.is_empty() {
+            order += 1;
+            steps.push(json!({
+                "step_id": "overrides-empty",
+                "order": order,
+                "stage": "overrides",
+                "kind": "override_group",
+                "label": "Custom overrides (0)",
+                "enabled": true,
+                "status": "skipped",
+                "matched_entry": Value::Null,
+                "coverage": Value::Null,
+                "target_action": Value::Null,
+                "reason_code": "no_overrides",
+            }));
+        } else {
+            for (idx, rule) in overrides.iter().enumerate() {
+                order += 1;
+                let step_id = format!("override-{}", idx + 1);
+                let rendered = rule.render();
+                let target_act = rule.action.target();
+                if winner.is_some() {
+                    steps.push(json!({
+                        "step_id": step_id,
+                        "order": order,
+                        "stage": "overrides",
+                        "kind": "override",
+                        "label": rendered,
+                        "enabled": true,
+                        "status": "not_evaluated",
+                        "matched_entry": Value::Null,
+                        "coverage": Value::Null,
+                        "target_action": target_act,
+                        "reason_code": "short_circuited_by_prior_match",
+                    }));
+                } else if let Some(cov) = query.custom(rule)? {
+                    let status = if cov == Coverage::Full { "matched" } else { "partial" };
+                    let reason = if cov == Coverage::Full {
+                        "override_matched"
+                    } else {
+                        "partial_cidr_coverage"
+                    };
+                    winner = Some((rendered.clone(), target_act, cov, step_id.clone()));
+                    steps.push(json!({
+                        "step_id": step_id,
+                        "order": order,
+                        "stage": "overrides",
+                        "kind": "override",
+                        "label": rendered,
+                        "enabled": true,
+                        "status": status,
+                        "matched_entry": { "kind": "override", "value": rule.value, "rule": rendered },
+                        "coverage": cov,
+                        "target_action": target_act,
+                        "reason_code": reason,
+                    }));
+                } else {
+                    steps.push(json!({
+                        "step_id": step_id,
+                        "order": order,
+                        "stage": "overrides",
+                        "kind": "override",
+                        "label": rendered,
+                        "enabled": true,
+                        "status": "not_matched",
+                        "matched_entry": Value::Null,
+                        "coverage": Value::Null,
+                        "target_action": target_act,
+                        "reason_code": "no_match",
+                    }));
+                }
             }
         }
-        let mut hits = Vec::new();
+
+        // Stage 2: Policy rule-set providers in exact evaluation order
         for &set in &providers {
-            if let Some((_, coverage, _)) = matches.iter().find(|m| m.0 == set) {
-                let action = policy::provider_target(set);
-                winner.get_or_insert_with(|| (format!("RULE-SET,{},{action}", set.as_str()), action, *coverage));
+            order += 1;
+            let step_id = format!("provider-{}", set.as_str());
+            let action = policy::provider_target(set);
+            let kind_matches = (set.behavior() == "domain") == (kind == "domain");
+            if winner.is_some() {
+                steps.push(json!({
+                    "step_id": step_id,
+                    "order": order,
+                    "stage": "providers",
+                    "kind": "rule_set",
+                    "label": set.as_str(),
+                    "enabled": true,
+                    "status": "not_evaluated",
+                    "matched_entry": Value::Null,
+                    "coverage": Value::Null,
+                    "target_action": action,
+                    "reason_code": "short_circuited_by_prior_match",
+                }));
+            } else if !kind_matches {
+                steps.push(json!({
+                    "step_id": step_id,
+                    "order": order,
+                    "stage": "providers",
+                    "kind": "rule_set",
+                    "label": set.as_str(),
+                    "enabled": true,
+                    "status": "skipped",
+                    "matched_entry": Value::Null,
+                    "coverage": Value::Null,
+                    "target_action": action,
+                    "reason_code": "target_kind_mismatch",
+                }));
+            } else if let Some((_, cov, entry)) = matches.iter().find(|m| m.0 == set) {
+                let status = if *cov == Coverage::Full { "matched" } else { "partial" };
+                let reason = if *cov == Coverage::Full {
+                    "ruleset_matched"
+                } else {
+                    "partial_cidr_coverage"
+                };
+                winner = Some((
+                    format!("RULE-SET,{},{action}", set.as_str()),
+                    action,
+                    *cov,
+                    step_id.clone(),
+                ));
+                steps.push(json!({
+                    "step_id": step_id,
+                    "order": order,
+                    "stage": "providers",
+                    "kind": "rule_set",
+                    "label": set.as_str(),
+                    "enabled": true,
+                    "status": status,
+                    "matched_entry": entry,
+                    "coverage": cov,
+                    "target_action": action,
+                    "reason_code": reason,
+                }));
+            } else {
+                steps.push(json!({
+                    "step_id": step_id,
+                    "order": order,
+                    "stage": "providers",
+                    "kind": "rule_set",
+                    "label": set.as_str(),
+                    "enabled": true,
+                    "status": "not_matched",
+                    "matched_entry": Value::Null,
+                    "coverage": Value::Null,
+                    "target_action": action,
+                    "reason_code": "no_match",
+                }));
             }
         }
-        for (set, coverage, entry) in matches {
-            hits.push(json!({"set": set, "coverage": coverage, "entry": entry, "enabled": providers.contains(&set)}));
+
+        // Disabled providers (not active in current policy — never highlighted or winning)
+        for set in RuleSet::ALL {
+            if providers.contains(&set) {
+                continue;
+            }
+            order += 1;
+            let action = policy::provider_target(set);
+            steps.push(json!({
+                "step_id": format!("disabled-{}", set.as_str()),
+                "order": order,
+                "stage": "providers",
+                "kind": "rule_set",
+                "label": set.as_str(),
+                "enabled": false,
+                "status": "disabled",
+                "matched_entry": Value::Null,
+                "coverage": Value::Null,
+                "target_action": action,
+                "reason_code": "disabled_in_policy",
+            }));
         }
-        let (rule, action, coverage) = winner.unwrap_or_else(|| {
-            let action = policy.match_target();
-            (format!("MATCH,{action}"), action, Coverage::Full)
+
+        // Stage 3: Policy default fallback (MATCH)
+        let match_action = policy.match_target();
+        let fallback_won = winner.is_none();
+        order += 1;
+        steps.push(json!({
+            "step_id": "match-fallback",
+            "order": order,
+            "stage": "fallback",
+            "kind": "match",
+            "label": format!("MATCH,{match_action}"),
+            "enabled": true,
+            "status": if fallback_won { "matched" } else { "not_evaluated" },
+            "matched_entry": if fallback_won { json!({"kind": "match", "value": match_action}) } else { Value::Null },
+            "coverage": if fallback_won { json!(Coverage::Full) } else { Value::Null },
+            "target_action": match_action,
+            "reason_code": if fallback_won { "default_fallback" } else { "short_circuited_by_prior_match" },
+        }));
+
+        let (rule, action, coverage, winner_step_id) = winner.unwrap_or_else(|| {
+            (
+                format!("MATCH,{match_action}"),
+                match_action,
+                Coverage::Full,
+                "match-fallback".to_owned(),
+            )
         });
+
+        // Build explicit directed edges along enabled evaluation chain.
+        let enabled_step_ids: Vec<&str> = steps
+            .iter()
+            .filter(|s| s["enabled"].as_bool() == Some(true))
+            .filter_map(|s| s["step_id"].as_str())
+            .collect();
+        let mut edges: Vec<Value> = Vec::new();
+        let mut passed_winner = false;
+        for pair in enabled_step_ids.windows(2) {
+            let from = pair[0];
+            let to = pair[1];
+            if from == winner_step_id {
+                passed_winner = true;
+            }
+            let active = !passed_winner;
+            edges.push(json!({
+                "edge_id": format!("edge-{from}-to-{to}"),
+                "from_step": from,
+                "to_step": to,
+                "branch": if active { "next" } else { "skip" },
+                "active": active,
+            }));
+        }
+        edges.push(json!({
+            "edge_id": format!("edge-{winner_step_id}-to-terminal"),
+            "from_step": winner_step_id,
+            "to_step": "__terminal__",
+            "branch": if fallback_won { "fallback" } else { "match" },
+            "active": true,
+        }));
+
+        let mut hits = Vec::new();
+        for (set, cov, entry) in matches {
+            hits.push(json!({"set": set, "coverage": cov, "entry": entry, "enabled": providers.contains(&set)}));
+        }
+
+        let decision = (coverage == Coverage::Full).then_some(action);
+        let completeness = if coverage == Coverage::Full {
+            "complete"
+        } else {
+            "partial"
+        };
+        let terminal_reason = if coverage == Coverage::Partial {
+            "partial_cidr_coverage"
+        } else if fallback_won {
+            "default_fallback"
+        } else if winner_step_id.starts_with("override-") {
+            "override_matched"
+        } else {
+            "ruleset_matched"
+        };
+
         // The first intersecting rule need not describe a whole subnet. Never
         // predict a single route by probing just its network address.
         Ok(json!({
-            "version": version.id, "source": version.source, "target": target, "kind": kind,
-            "policy": policy, "matches": hits, "rule": rule, "coverage": coverage,
-            "decision": (coverage == Coverage::Full).then_some(action),
-            "runtime_verified": false, "dns_resolved": false,
+            "version": version.id,
+            "source": version.source,
+            "target": target,
+            "kind": kind,
+            "policy": policy,
+            "matches": hits,
+            "rule": rule,
+            "coverage": coverage,
+            "decision": decision,
+            "runtime_verified": false,
+            "dns_resolved": false,
+            "trace": {
+                "trace_version": 1,
+                "policy_id": policy.to_string(),
+                "ruleset_version": version.id,
+                "ruleset_source": version.source,
+                "target_kind": kind,
+                "completeness": completeness,
+                "winner_step_id": winner_step_id,
+                "terminal": {
+                    "outcome": decision,
+                    "rule": rule,
+                    "coverage": coverage,
+                    "completeness": completeness,
+                    "reason_code": terminal_reason,
+                },
+                "steps": steps,
+                "edges": edges,
+            }
         }))
     }).await?
 }
@@ -421,10 +684,33 @@ mod tests {
         assert_eq!(result["rule"], "RULE-SET,private-domain,DIRECT");
         assert_eq!(result["matches"][1]["enabled"], false);
         assert_eq!(result["matches"][2]["enabled"], true);
+        assert_eq!(result["trace"]["trace_version"], 1);
+        assert_eq!(result["trace"]["completeness"], "complete");
+        assert_eq!(result["trace"]["winner_step_id"], "provider-private-domain");
+        assert_eq!(result["trace"]["terminal"]["outcome"], "DIRECT");
+        let trace_steps = result["trace"]["steps"].as_array().unwrap();
+        // Disabled cn-domain MUST be marked disabled (never highlighted or winning)
+        let cn_step = trace_steps
+            .iter()
+            .find(|s| s["label"] == "cn-domain")
+            .unwrap();
+        assert_eq!(cn_step["status"], "disabled");
+        assert_eq!(cn_step["enabled"], false);
+        // Short-circuited gfw-domain after private-domain win MUST be not_evaluated
+        let gfw_step = trace_steps
+            .iter()
+            .find(|s| s["step_id"] == "provider-gfw-domain")
+            .unwrap();
+        assert_eq!(gfw_step["status"], "not_evaluated");
+
+        let fallback = explain(root, "a.test.example", policy, &[]).await?;
+        assert_eq!(fallback["rule"], "MATCH,DIRECT");
+        assert_eq!(fallback["trace"]["winner_step_id"], "match-fallback");
         assert_eq!(
-            explain(root, "a.test.example", policy, &[]).await?["rule"],
-            "MATCH,DIRECT"
+            fallback["trace"]["terminal"]["reason_code"],
+            "default_fallback"
         );
+
         let custom = [
             Override::parse("DOMAIN-SUFFIX,example,FORCE_PROXY")?,
             Override::parse("DOMAIN-KEYWORD,test,FORCE_DIRECT")?,
@@ -434,14 +720,36 @@ mod tests {
             let result = explain(root, target, policy, &custom[..n]).await?;
             assert_eq!(result["decision"], decision);
             assert_eq!(result["rule"], custom[n - 1].render());
+            assert_eq!(result["trace"]["terminal"]["outcome"], decision);
+            assert_eq!(
+                result["trace"]["terminal"]["reason_code"],
+                "override_matched"
+            );
         }
         let result = explain(root, "192.0.2.0/24", policy, &[]).await?;
         assert_eq!(result["coverage"], "partial");
         assert!(result["decision"].is_null());
+        assert_eq!(result["trace"]["completeness"], "partial");
+        assert!(result["trace"]["terminal"]["outcome"].is_null());
+        assert_eq!(
+            result["trace"]["terminal"]["reason_code"],
+            "partial_cidr_coverage"
+        );
         assert_eq!(
             explain(root, "192.0.2.42", policy, &[]).await?["rule"],
             "RULE-SET,private-ip,DIRECT"
         );
+        // Verify all 4 policies emit complete traces
+        for pol in [
+            PolicyName::DefaultProxy,
+            PolicyName::DefaultDirect,
+            PolicyName::CnWhitelistV1,
+            PolicyName::GfwBlacklistV1,
+        ] {
+            let r = explain(root, "unmatched.invalid", pol, &[]).await?;
+            assert_eq!(r["trace"]["policy_id"], pol.to_string());
+            assert_eq!(r["trace"]["terminal"]["outcome"], pol.match_target());
+        }
         let damaged = root.join("rules").join(version.id).join("cn-domain.mrs");
         std::fs::write(damaged, b"invalid")?;
         assert!(browse(root, set, 0, 1).await.is_err());

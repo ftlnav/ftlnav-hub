@@ -14,7 +14,8 @@ use ftlnav_ops::{
     local_admin as v1,
     local_admin_v2::{
         self as v2, Action, CapabilitiesResult, DeliveryBinding, DeliveryCapabilities, ErrorBody,
-        ErrorCode, IdParams, ListParams, Method, PlanImpact, Product,
+        ErrorCode, IdParams, ListParams, Method, PilotPairingCapabilities, PlanImpact, Product,
+        RoutingTraceCapabilities,
     },
 };
 use serde::Deserialize;
@@ -117,6 +118,19 @@ impl App {
                 supports_import: true,
                 supports_mode_change: true,
                 supports_managed_export: true,
+                supported_clients: Some(vec!["clash".into()]),
+                pilot_pairing: Some(PilotPairingCapabilities {
+                    status: "SPEC_FROZEN_NOT_IMPLEMENTED".into(),
+                    spec_version: 1,
+                    uri_scheme: "<origin>/pair#<base64url(JCS(invitation))>".into(),
+                    max_bytes: 2048,
+                    ttl_secs: 600,
+                }),
+            }),
+            routing_trace: Some(RoutingTraceCapabilities {
+                api_version: 1,
+                supports_overrides: true,
+                supports_step_trace: true,
             }),
         }
     }

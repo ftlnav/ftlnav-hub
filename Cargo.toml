@@ -1,6 +1,6 @@
 [package]
 name = "ftlnav-hub"
-version = "0.1.0-rc.12"
+version = "0.1.0-rc.13"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
@@ -15,8 +15,8 @@ axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
-ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "e1e881a7c1274d0863b09b3167d42c9bea04e420" }
-ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "e1e881a7c1274d0863b09b3167d42c9bea04e420" }
+ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "26b7a2864943bccf3524fb3f73a1b06bf90b10d1" }
+ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "26b7a2864943bccf3524fb3f73a1b06bf90b10d1" }
 getrandom = "0.3"
 hex = "0.4"
 ipnet = "2"
