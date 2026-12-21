@@ -77,7 +77,15 @@ enum Action {
         action: Option<UserAction>,
     },
     /// Quick connect an existing or new device / 接入设备或获取订阅 (TTY)
-    Connect,
+    Connect {
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = delivery::ClientTarget::Clash,
+            help = "Target client family: clash (FlClash/Mihomo compatible, default) or pilot (SPEC_FROZEN_NOT_IMPLEMENTED)"
+        )]
+        client: delivery::ClientTarget,
+    },
     /// Connect a device and save a private link (TTY) / 接入设备并保存私有链接
     Onboard,
     /// Manage per-device subscriptions.
@@ -316,6 +324,13 @@ enum SubAction {
         url_file: Option<PathBuf>,
         #[arg(long, help = "Save a private 0600 QR PNG to a new path")]
         output: Option<PathBuf>,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = delivery::ClientTarget::Clash,
+            help = "Target client family: clash (FlClash/Mihomo compatible, default) or pilot (SPEC_FROZEN_NOT_IMPLEMENTED)"
+        )]
+        client: delivery::ClientTarget,
     },
     /// Losslessly import an existing protected URL file into Hub managed custody / 无损导入已有订阅链接
     Import {
@@ -459,7 +474,9 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             None | Some(terminal::MenuAction::Quit) => return Ok(None),
             Some(terminal::MenuAction::Init) => Action::Init(InitFlags::default()),
             Some(terminal::MenuAction::Status) => Action::Status,
-            Some(terminal::MenuAction::Connect) => Action::Connect,
+            Some(terminal::MenuAction::Connect) => Action::Connect {
+                client: delivery::ClientTarget::Clash,
+            },
             Some(terminal::MenuAction::Onboard) => Action::Onboard,
             Some(terminal::MenuAction::Outpost) => Action::Outpost { action: None },
             Some(terminal::MenuAction::User) => Action::User { action: None },
@@ -556,7 +573,8 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             };
             user(root, action).await?
         }
-        Action::Connect => {
+        Action::Connect { client } => {
+            delivery::ensure_client_supported(client)?;
             ensure!(prompt, "connect requires an interactive terminal");
             return guided::connect(root).await;
         }
@@ -571,7 +589,9 @@ async fn execute(options: Options) -> Result<Option<Value>> {
                     selector,
                     url_file,
                     output,
+                    client,
                 }) => {
+                    delivery::ensure_client_supported(client)?;
                     let Some(id) =
                         guided::resolve_subscription(root, selector.as_deref(), prompt).await?
                     else {

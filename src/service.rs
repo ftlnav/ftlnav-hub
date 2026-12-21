@@ -676,12 +676,17 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                         .map_err(|e| ErrorBody::new(ErrorCode::ValidationFailed, e.to_string()))
                 })
                 .transpose()?;
-            let (default_policy, overrides) = shared
+            let (default_policy, mut overrides) = shared
                 .app
                 .lock()
                 .await
                 .routing(sub_id)
                 .map_err(domain_err)?;
+            for raw in &p.overrides {
+                let parsed = crate::policy::Override::parse(raw)
+                    .map_err(|e| ErrorBody::new(ErrorCode::ValidationFailed, e.to_string()))?;
+                overrides.push(parsed);
+            }
             rules::query::explain(
                 &shared.root,
                 &p.target,
