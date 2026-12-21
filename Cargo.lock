@@ -556,7 +556,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=be49f94b10b4e1525ada2aca53e325653ca25dc7#be49f94b10b4e1525ada2aca53e325653ca25dc7"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=71627d460672787e0ee4d611fbb9589e5b0926c2#71627d460672787e0ee4d611fbb9589e5b0926c2"
 dependencies = [
  "anyhow",
  "axum",
@@ -586,7 +586,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-spec"
 version = "1.0.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=be49f94b10b4e1525ada2aca53e325653ca25dc7#be49f94b10b4e1525ada2aca53e325653ca25dc7"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=71627d460672787e0ee4d611fbb9589e5b0926c2#71627d460672787e0ee4d611fbb9589e5b0926c2"
 dependencies = [
  "serde",
  "uuid",
@@ -1908,7 +1908,7 @@ dependencies = [
 [[package]]
 name = "terminal-ui-cliclack"
 version = "0.1.1"
-source = "git+https://github.com/JerrySkywalker/terminal-ui-contract?rev=4cfb98f9048e9e9d3bb926370074c7a6d8a179df#4cfb98f9048e9e9d3bb926370074c7a6d8a179df"
+source = "git+https://github.com/JerrySkywalker/terminal-ui-contract?rev=61fc564fd4dda3974132a0370df7a902460d7434#61fc564fd4dda3974132a0370df7a902460d7434"
 dependencies = [
  "cliclack",
  "console",
@@ -1919,7 +1919,7 @@ dependencies = [
 [[package]]
 name = "terminal-ui-contract"
 version = "0.2.1"
-source = "git+https://github.com/JerrySkywalker/terminal-ui-contract?rev=4cfb98f9048e9e9d3bb926370074c7a6d8a179df#4cfb98f9048e9e9d3bb926370074c7a6d8a179df"
+source = "git+https://github.com/JerrySkywalker/terminal-ui-contract?rev=61fc564fd4dda3974132a0370df7a902460d7434#61fc564fd4dda3974132a0370df7a902460d7434"
 dependencies = [
  "serde",
  "toml",
