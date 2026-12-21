@@ -265,9 +265,50 @@ pub async fn explain(
     policy: PolicyName,
     overrides: &[Override],
 ) -> Result<Value> {
+    explain_with_simulation(root, target, policy, overrides, None).await
+}
+
+pub async fn explain_with_simulation(
+    root: &Path,
+    target: &str,
+    policy: PolicyName,
+    overrides: &[Override],
+    group_selection: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Value> {
     let root = root.to_owned();
     let query = Target::parse(target)?;
     let overrides = policy::normalize_overrides(overrides)?;
+    let sim = if let Some(sel) = group_selection {
+        let parse_act = |key: &str, default_act: &'static str| -> Result<&'static str> {
+            match sel.get(key).map(|v| v.trim().to_ascii_uppercase()) {
+                None => Ok(default_act),
+                Some(ref v) if v == "PROXY" => Ok("PROXY"),
+                Some(ref v) if v == "DIRECT" => Ok("DIRECT"),
+                Some(ref v) if v == "REJECT" => Ok("REJECT"),
+                Some(_) => anyhow::bail!(
+                    "invalid simulated group action for {key} (expected PROXY or DIRECT)"
+                ),
+            }
+        };
+        let default_final = policy.match_target();
+        let default_gfw = if policy == PolicyName::DefaultDirect {
+            "DIRECT"
+        } else {
+            "PROXY"
+        };
+        let default_cn = if policy == PolicyName::DefaultProxy {
+            "PROXY"
+        } else {
+            "DIRECT"
+        };
+        Some((
+            parse_act("final", default_final)?,
+            parse_act("gfw", default_gfw)?,
+            parse_act("cn", default_cn)?,
+        ))
+    } else {
+        None
+    };
     tokio::task::spawn_blocking(move || {
         let version = current(&root)?.context("no validated rule version is active")?;
         let (kind, target) = match &query {
@@ -275,7 +316,17 @@ pub async fn explain(
             Target::Ip(ip) => ("ip", ip.to_string()),
             Target::Cidr(net) => ("cidr", net.to_string()),
         };
-        let providers = policy.providers();
+        let providers = if sim.is_some() {
+            vec![
+                RuleSet::PrivateDomain,
+                RuleSet::PrivateIp,
+                RuleSet::GfwDomain,
+                RuleSet::CnDomain,
+                RuleSet::CnIp,
+            ]
+        } else {
+            policy.providers()
+        };
         let mut matches = Vec::new();
         for set in RuleSet::ALL {
             if (set.behavior() == "domain") != (kind == "domain") {
@@ -377,7 +428,15 @@ pub async fn explain(
         for &set in &providers {
             order += 1;
             let step_id = format!("provider-{}", set.as_str());
-            let action = policy::provider_target(set);
+            let action = if let Some((_, gfw_act, cn_act)) = sim {
+                match set {
+                    RuleSet::PrivateDomain | RuleSet::PrivateIp => "DIRECT",
+                    RuleSet::GfwDomain => gfw_act,
+                    RuleSet::CnDomain | RuleSet::CnIp => cn_act,
+                }
+            } else {
+                policy::provider_target(set)
+            };
             let kind_matches = (set.behavior() == "domain") == (kind == "domain");
             if winner.is_some() {
                 steps.push(json!({
@@ -473,7 +532,7 @@ pub async fn explain(
         }
 
         // Stage 3: Policy default fallback (MATCH)
-        let match_action = policy.match_target();
+        let match_action = sim.map_or_else(|| policy.match_target(), |(final_act, _, _)| final_act);
         let fallback_won = winner.is_none();
         order += 1;
         steps.push(json!({
@@ -559,6 +618,7 @@ pub async fn explain(
             "target": target,
             "kind": kind,
             "policy": policy,
+            "simulated_group_selection": sim.map(|(f, g, c)| json!({"final": f, "gfw": g, "cn": c})),
             "matches": hits,
             "rule": rule,
             "coverage": coverage,

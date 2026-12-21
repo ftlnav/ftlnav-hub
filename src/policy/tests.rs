@@ -55,6 +55,8 @@ fn renders_typed_proxies_and_preserves_rule_precedence() -> Result<()> {
         origin: &origin,
         token: &token,
         policy: PolicyName::CnWhitelistV1,
+        routing_mode: RoutingMode::HubLocked,
+        group_naming_preset: GroupNamingPreset::MinimalEn,
         overrides: &overrides,
         groups: &[GroupSpec {
             name: "Fast".to_owned(),
@@ -136,5 +138,89 @@ fn rejects_conflicting_or_injected_rules() -> Result<()> {
     assert!(Override::parse("DOMAIN,../example.test,REJECT").is_err());
     assert!(Override::parse("DOMAIN,example.test,REJECT,MATCH").is_err());
     assert!(Override::parse("IP-CIDR,2001:db8::/32,REJECT").is_err());
+    Ok(())
+}
+
+#[test]
+fn client_managed_renders_all_four_naming_presets_and_preserves_overrides() -> Result<()> {
+    let origin = Url::parse("https://hub.example.test:18444/")?;
+    let token = Secret("b".repeat(64));
+    let hub_id = Uuid::new_v4();
+    let subscription_id = Uuid::new_v4();
+    let nodes = [node(
+        ClientParameters::Hysteria2 {
+            server_name: "proxy.example.test".into(),
+        },
+        ProxyCredential::Hysteria2 {
+            password: Secret("synthetic".into()),
+        },
+    )];
+    let overrides = [
+        Override::parse("DOMAIN-SUFFIX,forced.example.test,FORCE_PROXY")?,
+        Override::parse("DOMAIN,blocked.example.test,REJECT")?,
+    ];
+    for preset in [
+        GroupNamingPreset::MinimalEn,
+        GroupNamingPreset::Professional,
+        GroupNamingPreset::BilingualEmoji,
+        GroupNamingPreset::StarWars,
+    ] {
+        let gn = preset.names();
+        let output = render(Profile {
+            hub_id,
+            subscription_id,
+            origin: &origin,
+            token: &token,
+            policy: PolicyName::GfwBlacklistV1,
+            routing_mode: RoutingMode::ClientManaged,
+            group_naming_preset: preset,
+            overrides: &overrides,
+            groups: &[],
+            nodes: &nodes,
+            fallback_probe: None,
+        })?;
+        let yaml: Value = serde_yaml::from_str(&output)?;
+        assert_eq!(yaml["proxy-groups"][0]["name"].as_str(), Some(gn.proxy));
+        assert_eq!(
+            yaml["proxy-groups"][1]["name"].as_str(),
+            Some(gn.final_group)
+        );
+        // GfwBlacklistV1 defaults FINAL to DIRECT first, PROXY second!
+        assert_eq!(
+            yaml["proxy-groups"][1]["proxies"][0].as_str(),
+            Some("DIRECT")
+        );
+        assert_eq!(
+            yaml["proxy-groups"][1]["proxies"][1].as_str(),
+            Some(gn.proxy)
+        );
+        assert_eq!(yaml["proxy-groups"][2]["name"].as_str(), Some(gn.gfw));
+        assert_eq!(yaml["proxy-groups"][3]["name"].as_str(), Some(gn.cn));
+        // All 5 providers emitted in client_managed mode
+        for key in [
+            "private-domain",
+            "private-ip",
+            "gfw-domain",
+            "cn-domain",
+            "cn-ip",
+        ] {
+            assert!(yaml["rule-providers"].get(key).is_some(), "missing {key}");
+        }
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(rules[0], "DOMAIN,blocked.example.test,REJECT");
+        assert_eq!(
+            rules[1],
+            format!("DOMAIN-SUFFIX,forced.example.test,{}", gn.proxy)
+        );
+        assert_eq!(
+            rules.last().copied(),
+            Some(format!("MATCH,{}", gn.final_group).as_str())
+        );
+    }
     Ok(())
 }

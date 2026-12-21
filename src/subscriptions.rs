@@ -15,7 +15,10 @@ use uuid::Uuid;
 use crate::{
     config::DeliveryMode,
     federation::{Federation, new_token, now, token_digest},
-    policy::{GroupSpec, Node, Override, PolicyName, normalize_overrides, validate_groups},
+    policy::{
+        GroupNamingPreset, GroupSpec, Node, Override, PolicyName, RoutingMode, normalize_overrides,
+        validate_groups,
+    },
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -69,6 +72,10 @@ impl FromStr for Scope {
 #[serde(deny_unknown_fields)]
 pub struct ProfileEdit {
     pub policy: Option<PolicyName>,
+    #[serde(default)]
+    pub routing_mode: Option<RoutingMode>,
+    #[serde(default)]
+    pub group_naming_preset: Option<GroupNamingPreset>,
     pub overrides: Option<Vec<Override>>,
     pub scope: Option<Vec<Scope>>,
     pub groups: Option<Vec<GroupSpec>>,
@@ -109,6 +116,10 @@ pub struct Subscription {
     pub id: Uuid,
     pub device: Uuid,
     pub policy: PolicyName,
+    #[serde(default = "RoutingMode::legacy_default")]
+    pub routing_mode: RoutingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_naming_preset: Option<GroupNamingPreset>,
     pub overrides: Vec<Override>,
     #[serde(default)]
     pub groups: Vec<GroupSpec>,
@@ -204,6 +215,8 @@ impl Accounts {
             id,
             device,
             policy: PolicyName::default(),
+            routing_mode: RoutingMode::ClientManaged,
+            group_naming_preset: None,
             overrides: Vec::new(),
             groups: Vec::new(),
             scope: Vec::new(),
@@ -535,6 +548,20 @@ impl Binding {
 }
 
 impl Subscription {
+    pub fn allowed_providers(&self) -> Vec<ftlnav_spec::RuleSet> {
+        if self.routing_mode == RoutingMode::ClientManaged {
+            vec![
+                ftlnav_spec::RuleSet::PrivateDomain,
+                ftlnav_spec::RuleSet::PrivateIp,
+                ftlnav_spec::RuleSet::GfwDomain,
+                ftlnav_spec::RuleSet::CnDomain,
+                ftlnav_spec::RuleSet::CnIp,
+            ]
+        } else {
+            self.policy.providers()
+        }
+    }
+
     pub fn digest_bytes(&self) -> [u8; 32] {
         self.digest
     }
@@ -595,6 +622,12 @@ impl Subscription {
         }
         if let Some(policy) = edit.policy {
             self.policy = policy;
+        }
+        if let Some(routing_mode) = edit.routing_mode {
+            self.routing_mode = routing_mode;
+        }
+        if let Some(preset) = edit.group_naming_preset {
+            self.group_naming_preset = Some(preset);
         }
         if let Some(overrides) = overrides {
             self.overrides = overrides;

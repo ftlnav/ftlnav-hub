@@ -1,4 +1,4 @@
-use crate::policy::PolicyName;
+use crate::policy::{GroupNamingPreset, PolicyName, RoutingMode};
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -60,6 +60,10 @@ pub struct Config {
     #[serde(default)]
     pub default_policy: PolicyName,
     #[serde(default)]
+    pub default_routing_mode: RoutingMode,
+    #[serde(default)]
+    pub default_group_naming_preset: GroupNamingPreset,
+    #[serde(default)]
     pub fallback_probe: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_mode: Option<DeliveryMode>,
@@ -110,6 +114,8 @@ impl Config {
                 .context("resolve trusted CA")?,
             lease_secs,
             default_policy: PolicyName::default(),
+            default_routing_mode: RoutingMode::default(),
+            default_group_naming_preset: GroupNamingPreset::default(),
             fallback_probe: None,
             delivery_mode: None,
             delivery_schema: None,

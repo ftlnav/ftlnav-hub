@@ -55,6 +55,10 @@ pub enum Command {
     PolicyDefault,
     SetPolicyDefault {
         policy: policy::PolicyName,
+        #[serde(default)]
+        routing_mode: Option<policy::RoutingMode>,
+        #[serde(default)]
+        group_naming_preset: Option<policy::GroupNamingPreset>,
     },
     PairList,
     Invite,
@@ -645,7 +649,10 @@ impl App {
         index
     }
 
-    pub fn profile(&self, secret: &str) -> Result<String> {
+    pub fn profile_with_meta(
+        &self,
+        secret: &str,
+    ) -> Result<(String, policy::RoutingMode, policy::GroupNamingPreset)> {
         let now = federation::now();
         let sub = self.data.accounts.find(secret, now).ok_or_else(not_found)?;
         let nodes = sub.nodes(&self.data.federation, now);
@@ -664,24 +671,34 @@ impl App {
             .map(Url::parse)
             .transpose()?;
         let token = Secret(secret.into());
-        policy::render(Profile {
+        let preset = sub
+            .group_naming_preset
+            .unwrap_or(self.config.default_group_naming_preset);
+        let yaml = policy::render(Profile {
             hub_id: self.config.hub_id,
             subscription_id: sub.id,
             origin: &origin,
             token: &token,
             policy: sub.policy,
+            routing_mode: sub.routing_mode,
+            group_naming_preset: preset,
             overrides: &sub.overrides,
             groups: &sub.groups,
             nodes: &nodes,
             fallback_probe: probe.as_ref(),
-        })
+        })?;
+        Ok((yaml, sub.routing_mode, preset))
+    }
+
+    pub fn profile(&self, secret: &str) -> Result<String> {
+        Ok(self.profile_with_meta(secret)?.0)
     }
 
     pub fn rule_authorized(&self, secret: &str, name: &str) -> Result<RuleSet> {
         let now = federation::now();
         let rule = RuleSet::parse(name).ok_or_else(not_found)?;
         let sub = self.data.accounts.find(secret, now).ok_or_else(not_found)?;
-        if !sub.policy.providers().contains(&rule)
+        if !sub.allowed_providers().contains(&rule)
             || sub.nodes(&self.data.federation, now).is_empty()
         {
             return Err(not_found().into());
@@ -712,13 +729,31 @@ impl App {
                 "users": self.data.accounts.users.len(),
                 "devices": self.data.accounts.devices.len(), "subscriptions": self.data.accounts.subscriptions.len()})),
             Command::Backup => Ok(serde_json::to_value(self.backup())?),
-            Command::PolicyDefault => Ok(json!({"default_policy":self.config.default_policy})),
-            Command::SetPolicyDefault { policy } => {
+            Command::PolicyDefault => Ok(json!({
+                "default_policy": self.config.default_policy,
+                "default_routing_mode": self.config.default_routing_mode,
+                "default_group_naming_preset": self.config.default_group_naming_preset,
+            })),
+            Command::SetPolicyDefault {
+                policy,
+                routing_mode,
+                group_naming_preset,
+            } => {
                 let mut config = self.config.clone();
                 config.default_policy = policy;
+                if let Some(rm) = routing_mode {
+                    config.default_routing_mode = rm;
+                }
+                if let Some(preset) = group_naming_preset {
+                    config.default_group_naming_preset = preset;
+                }
                 crate::store::private_write(self.database.root(), "instance.json", &serde_json::to_vec_pretty(&config)?)?;
                 self.config = config;
-                Ok(json!({"default_policy":policy}))
+                Ok(json!({
+                    "default_policy": self.config.default_policy,
+                    "default_routing_mode": self.config.default_routing_mode,
+                    "default_group_naming_preset": self.config.default_group_naming_preset,
+                }))
             },
             Command::PairList => {
                 let catalog = self.data.federation.catalog().into_iter().map(|(pair_id, grant, endpoint)| {
@@ -1013,6 +1048,9 @@ impl App {
                     _ => anyhow::bail!("choose one device"),
                 };
                 profile.policy=Some(profile.policy.unwrap_or(config.default_policy));
+                if profile.routing_mode.is_none() {
+                    profile.routing_mode = Some(config.default_routing_mode);
+                }
                 require_group_probe(config,&profile)?;
                 let mode = config.effective_delivery_mode();
                 let (id,token)=accounts.create_with_mode(&data.federation,device_id,profile,mode)?;
@@ -1026,6 +1064,9 @@ impl App {
             }),
             Command::SubCreate { device, mut profile } => self.mutate_with_vault_stage(|config, data| {
                 profile.policy = Some(profile.policy.unwrap_or(config.default_policy));
+                if profile.routing_mode.is_none() {
+                    profile.routing_mode = Some(config.default_routing_mode);
+                }
                 require_group_probe(config, &profile)?;
                 let mode = config.effective_delivery_mode();
                 let (id, token) = data.accounts.create_with_mode(&data.federation, device, profile, mode)?;
@@ -1086,6 +1127,7 @@ fn public_subscription(sub: &Subscription, federation: &Federation) -> Value {
             "publishable": active, "observation": observed})
     }).collect();
     json!({"id": sub.id, "device": sub.device, "phase": sub.phase, "policy": sub.policy,
+        "routing_mode": sub.routing_mode, "group_naming_preset": sub.group_naming_preset,
         "new_authentication_revocation_confirmed":sub.revocation_confirmed(federation),
         "overrides": sub.overrides, "scope": sub.scope, "groups":sub.groups, "expires_at": sub.expires_at, "bindings": bindings})
 }
