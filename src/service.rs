@@ -354,8 +354,22 @@ async fn subscription(
     path: Result<RoutePath<String>, PathRejection>,
 ) -> ApiResult {
     let secret = parameter(path)?;
-    let yaml = shared.app.lock().await.profile(&secret)?;
-    Ok(([(header::CONTENT_TYPE, "application/yaml")], yaml).into_response())
+    let (yaml, routing_mode, preset) = shared.app.lock().await.profile_with_meta(&secret)?;
+    let mut response = ([(header::CONTENT_TYPE, "application/yaml")], yaml).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::HeaderName::from_static("profile-update-interval"),
+        HeaderValue::from_static("1"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-ftlnav-routing-mode"),
+        HeaderValue::from_static(routing_mode.as_str()),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-ftlnav-naming-preset"),
+        HeaderValue::from_static(preset.as_str()),
+    );
+    Ok(response)
 }
 
 async fn rule(
@@ -687,11 +701,12 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     .map_err(|e| ErrorBody::new(ErrorCode::ValidationFailed, e.to_string()))?;
                 overrides.push(parsed);
             }
-            rules::query::explain(
+            rules::query::explain_with_simulation(
                 &shared.root,
                 &p.target,
                 explicit_policy.unwrap_or(default_policy),
                 &overrides,
+                p.group_selection.as_ref(),
             )
             .await
             .map_err(domain_err)
@@ -1816,6 +1831,8 @@ mod conditional_tests {
             tls_ca: None,
             lease_secs: 600,
             default_policy: crate::policy::PolicyName::CnWhitelistV1,
+            default_routing_mode: crate::policy::RoutingMode::ClientManaged,
+            default_group_naming_preset: crate::policy::GroupNamingPreset::MinimalEn,
             fallback_probe: None,
             delivery_mode: None,
             delivery_schema: None,

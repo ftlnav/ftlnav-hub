@@ -183,6 +183,8 @@ impl Draft {
             policy: old
                 .is_none_or(|d| d.policy != self.policy)
                 .then_some(self.policy),
+            routing_mode: None,
+            group_naming_preset: None,
             expires_at: old
                 .is_none_or(|d| d.expires_at != self.expires_at)
                 .then_some(self.expires_at),

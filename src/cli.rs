@@ -281,6 +281,8 @@ impl From<ProfileFlags> for ProfileEdit {
     fn from(value: ProfileFlags) -> Self {
         Self {
             policy: value.policy,
+            routing_mode: None,
+            group_naming_preset: None,
             overrides: (value.clear_overrides || !value.overrides.is_empty())
                 .then_some(value.overrides),
             scope: (value.clear_scope || !value.scope.is_empty()).then_some(value.scope),
@@ -540,7 +542,15 @@ async fn execute(options: Options) -> Result<Option<Value>> {
             ]),
             PolicyAction::Default => service::call(root, Command::PolicyDefault).await?,
             PolicyAction::SetDefault { policy } => {
-                service::call(root, Command::SetPolicyDefault { policy }).await?
+                service::call(
+                    root,
+                    Command::SetPolicyDefault {
+                        policy,
+                        routing_mode: None,
+                        group_naming_preset: None,
+                    },
+                )
+                .await?
             }
         },
         Action::Serve => {

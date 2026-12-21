@@ -14,6 +14,153 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    #[default]
+    ClientManaged,
+    HubLocked,
+}
+
+impl RoutingMode {
+    pub fn legacy_default() -> Self {
+        Self::HubLocked
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientManaged => "client_managed",
+            Self::HubLocked => "hub_locked",
+        }
+    }
+}
+
+impl fmt::Display for RoutingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoutingMode {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim() {
+            "client_managed" | "client-managed" => Ok(Self::ClientManaged),
+            "hub_locked" | "hub-locked" => Ok(Self::HubLocked),
+            _ => bail!("unknown routing mode (expected client_managed or hub_locked)"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupNamingPreset {
+    #[default]
+    MinimalEn,
+    Professional,
+    BilingualEmoji,
+    StarWars,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroupNames {
+    pub proxy: &'static str,
+    pub final_group: &'static str,
+    pub gfw: &'static str,
+    pub cn: &'static str,
+    pub fallback: &'static str,
+}
+
+impl GroupNamingPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MinimalEn => "minimal_en",
+            Self::Professional => "professional",
+            Self::BilingualEmoji => "bilingual_emoji",
+            Self::StarWars => "star_wars",
+        }
+    }
+
+    pub fn names(self) -> GroupNames {
+        match self {
+            Self::MinimalEn => GroupNames {
+                proxy: "PROXY",
+                final_group: "FINAL",
+                gfw: "GFW",
+                cn: "CN",
+                fallback: "FTL-FALLBACK",
+            },
+            Self::Professional => GroupNames {
+                proxy: "Outbound-Proxy",
+                final_group: "Default-Route",
+                gfw: "Restricted-Net",
+                cn: "CN-Direct",
+                fallback: "Auto-Failover",
+            },
+            Self::BilingualEmoji => GroupNames {
+                proxy: "🚀 节点选择 (PROXY)",
+                final_group: "🐟 兜底分流 (FINAL)",
+                gfw: "🧱 受限名单 (GFW)",
+                cn: "🇨🇳 国内直连 (CN)",
+                fallback: "⚡ 自动容灾",
+            },
+            Self::StarWars => GroupNames {
+                proxy: "🚀 超空间跃迁 (Hyperdrive)",
+                final_group: "🌌 航线总控 (Navicomputer)",
+                gfw: "🛡️ 帝国封锁区 (Blockade)",
+                cn: "🪐 核心星区 (Core Worlds)",
+                fallback: "⚡ 千年隼优选 (Falcon)",
+            },
+        }
+    }
+
+    pub fn all_presets_json() -> serde_json::Value {
+        let items: Vec<serde_json::Value> = [
+            (Self::MinimalEn, "Minimal English", "简洁英文版"),
+            (Self::Professional, "Professional", "专业版"),
+            (Self::BilingualEmoji, "Bilingual + Emoji", "中英 Emoji 版"),
+            (Self::StarWars, "Star Wars", "星球大战版"),
+        ]
+        .into_iter()
+        .map(|(preset, label_en, label_zh)| {
+            let n = preset.names();
+            serde_json::json!({
+                "id": preset.as_str(),
+                "label_en": label_en,
+                "label_zh": label_zh,
+                "slots": {
+                    "proxy": n.proxy,
+                    "final": n.final_group,
+                    "gfw": n.gfw,
+                    "cn": n.cn,
+                    "fallback": n.fallback,
+                }
+            })
+        })
+        .collect();
+        serde_json::Value::Array(items)
+    }
+}
+
+impl fmt::Display for GroupNamingPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GroupNamingPreset {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim() {
+            "minimal_en" | "minimal-en" => Ok(Self::MinimalEn),
+            "professional" => Ok(Self::Professional),
+            "bilingual_emoji" | "bilingual-emoji" => Ok(Self::BilingualEmoji),
+            "star_wars" | "star-wars" => Ok(Self::StarWars),
+            _ => bail!("unknown group naming preset"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyName {
     #[default]
@@ -161,12 +308,16 @@ pub struct Override {
 
 impl Override {
     pub(crate) fn render(&self) -> String {
-        format!(
-            "{},{},{}",
-            self.kind.as_str(),
-            self.value,
-            self.action.target()
-        )
+        self.render_with_proxy("PROXY")
+    }
+
+    pub(crate) fn render_with_proxy(&self, proxy_group: &str) -> String {
+        let target = match self.action {
+            RuleAction::Reject => "REJECT",
+            RuleAction::ForceDirect => "DIRECT",
+            RuleAction::ForceProxy => proxy_group,
+        };
+        format!("{},{},{}", self.kind.as_str(), self.value, target)
     }
 
     pub fn parse(source: &str) -> Result<Self> {
@@ -319,6 +470,8 @@ pub struct Profile<'a> {
     pub origin: &'a Url,
     pub token: &'a Secret,
     pub policy: PolicyName,
+    pub routing_mode: RoutingMode,
+    pub group_naming_preset: GroupNamingPreset,
     pub overrides: &'a [Override],
     pub groups: &'a [GroupSpec],
     pub nodes: &'a [Node],
@@ -561,13 +714,18 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
         !names.is_empty(),
         "no active proxy endpoints for this subscription"
     );
+    let gn = if profile.routing_mode == RoutingMode::ClientManaged {
+        profile.group_naming_preset.names()
+    } else {
+        GroupNamingPreset::MinimalEn.names()
+    };
     let mut proxy_groups = Vec::new();
     let mut selectable = names.clone();
     if let Some(probe) = profile.fallback_probe {
         ensure!(https_url(probe), "invalid HTTPS fallback probe URL");
-        selectable.push("FTL-FALLBACK".into());
+        selectable.push(gn.fallback.into());
         proxy_groups.push(ProxyGroup::Fallback {
-            name: "FTL-FALLBACK",
+            name: gn.fallback,
             proxies: names.clone(),
             url: probe.as_str(),
             interval: 300,
@@ -619,40 +777,115 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
         selectable.push(name.to_owned());
         proxy_groups.push(rendered);
     }
-    proxy_groups.insert(
-        0,
-        ProxyGroup::Select {
-            name: "PROXY",
-            proxies: selectable,
-        },
-    );
 
     let overrides = normalize_overrides(profile.overrides)?;
-    let mut rules: Vec<_> = overrides.iter().map(Override::render).collect();
     let mut rule_providers = BTreeMap::new();
-    for set in profile.policy.providers() {
-        let mut url = profile.origin.clone();
-        url.set_path(&format!("/s/{}/rules/{}", profile.token.0, set.as_str()));
-        let provider = Provider {
-            kind: "http",
-            format: "mrs",
-            behavior: set.behavior(),
-            url: url.into(),
-            path: format!(
-                "./rules/{}/{}/{}.mrs",
-                profile.hub_id,
-                profile.subscription_id,
-                set.as_str()
-            ),
-            interval: 3600,
-            proxy: "DIRECT",
-            size_limit: MAX_COMPRESSED_BYTES,
+    let mut rules: Vec<String>;
+
+    if profile.routing_mode == RoutingMode::ClientManaged {
+        let final_proxies = match profile.policy {
+            PolicyName::DefaultProxy | PolicyName::CnWhitelistV1 => {
+                vec![gn.proxy.to_owned(), "DIRECT".to_owned()]
+            }
+            PolicyName::DefaultDirect | PolicyName::GfwBlacklistV1 => {
+                vec!["DIRECT".to_owned(), gn.proxy.to_owned()]
+            }
         };
-        rule_providers.insert(set.as_str(), provider);
-        let target = provider_target(set);
-        rules.push(format!("RULE-SET,{},{target}", set.as_str()));
+        let gfw_proxies = match profile.policy {
+            PolicyName::DefaultDirect => vec!["DIRECT".to_owned(), gn.proxy.to_owned()],
+            _ => vec![gn.proxy.to_owned(), "DIRECT".to_owned()],
+        };
+        let cn_proxies = match profile.policy {
+            PolicyName::DefaultProxy => vec![gn.proxy.to_owned(), "DIRECT".to_owned()],
+            _ => vec!["DIRECT".to_owned(), gn.proxy.to_owned()],
+        };
+        let mut ordered = vec![
+            ProxyGroup::Select {
+                name: gn.proxy,
+                proxies: selectable,
+            },
+            ProxyGroup::Select {
+                name: gn.final_group,
+                proxies: final_proxies,
+            },
+            ProxyGroup::Select {
+                name: gn.gfw,
+                proxies: gfw_proxies,
+            },
+            ProxyGroup::Select {
+                name: gn.cn,
+                proxies: cn_proxies,
+            },
+        ];
+        ordered.extend(proxy_groups);
+        proxy_groups = ordered;
+
+        rules = overrides
+            .iter()
+            .map(|o| o.render_with_proxy(gn.proxy))
+            .collect();
+        let sets = [
+            (RuleSet::PrivateDomain, "DIRECT"),
+            (RuleSet::PrivateIp, "DIRECT"),
+            (RuleSet::GfwDomain, gn.gfw),
+            (RuleSet::CnDomain, gn.cn),
+            (RuleSet::CnIp, gn.cn),
+        ];
+        for (set, target) in sets {
+            let mut url = profile.origin.clone();
+            url.set_path(&format!("/s/{}/rules/{}", profile.token.0, set.as_str()));
+            let provider = Provider {
+                kind: "http",
+                format: "mrs",
+                behavior: set.behavior(),
+                url: url.into(),
+                path: format!(
+                    "./rules/{}/{}/{}.mrs",
+                    profile.hub_id,
+                    profile.subscription_id,
+                    set.as_str()
+                ),
+                interval: 3600,
+                proxy: "DIRECT",
+                size_limit: MAX_COMPRESSED_BYTES,
+            };
+            rule_providers.insert(set.as_str(), provider);
+            rules.push(format!("RULE-SET,{},{target}", set.as_str()));
+        }
+        rules.push(format!("MATCH,{}", gn.final_group));
+    } else {
+        proxy_groups.insert(
+            0,
+            ProxyGroup::Select {
+                name: "PROXY",
+                proxies: selectable,
+            },
+        );
+        rules = overrides.iter().map(Override::render).collect();
+        for set in profile.policy.providers() {
+            let mut url = profile.origin.clone();
+            url.set_path(&format!("/s/{}/rules/{}", profile.token.0, set.as_str()));
+            let provider = Provider {
+                kind: "http",
+                format: "mrs",
+                behavior: set.behavior(),
+                url: url.into(),
+                path: format!(
+                    "./rules/{}/{}/{}.mrs",
+                    profile.hub_id,
+                    profile.subscription_id,
+                    set.as_str()
+                ),
+                interval: 3600,
+                proxy: "DIRECT",
+                size_limit: MAX_COMPRESSED_BYTES,
+            };
+            rule_providers.insert(set.as_str(), provider);
+            let target = provider_target(set);
+            rules.push(format!("RULE-SET,{},{target}", set.as_str()));
+        }
+        rules.push(format!("MATCH,{}", profile.policy.match_target()));
     }
-    rules.push(format!("MATCH,{}", profile.policy.match_target()));
     serde_yaml::to_string(&Config {
         mode: "rule",
         allow_lan: false,

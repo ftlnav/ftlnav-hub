@@ -5,7 +5,7 @@ use super::{App, Command, public_subscription, require_group_probe};
 use crate::{
     config::DeliveryMode,
     federation,
-    policy::{self, GroupSpec, Override, PolicyName},
+    policy::{self, GroupNamingPreset, GroupSpec, Override, PolicyName, RoutingMode},
     rules,
     subscriptions::{self, Phase, ProfileEdit, Scope},
     vault::VaultStatus,
@@ -13,9 +13,9 @@ use crate::{
 use ftlnav_ops::{
     local_admin as v1,
     local_admin_v2::{
-        self as v2, Action, CapabilitiesResult, DeliveryBinding, DeliveryCapabilities, ErrorBody,
-        ErrorCode, IdParams, ListParams, Method, PilotPairingCapabilities, PlanImpact, Product,
-        RoutingTraceCapabilities,
+        self as v2, Action, CapabilitiesResult, ClientRoutingCapabilities, DeliveryBinding,
+        DeliveryCapabilities, ErrorBody, ErrorCode, IdParams, ListParams, Method,
+        PilotPairingCapabilities, PlanImpact, Product, RoutingTraceCapabilities,
     },
 };
 use serde::Deserialize;
@@ -131,6 +131,31 @@ impl App {
                 api_version: 1,
                 supports_overrides: true,
                 supports_step_trace: true,
+            }),
+            live_flows: None,
+            client_routing: Some(ClientRoutingCapabilities {
+                api_version: 1,
+                supported_routing_modes: vec!["client_managed".into(), "hub_locked".into()],
+                default_routing_mode: self.config.default_routing_mode.as_str().into(),
+                supported_group_naming_presets: vec![
+                    "minimal_en".into(),
+                    "professional".into(),
+                    "bilingual_emoji".into(),
+                    "star_wars".into(),
+                ],
+                default_group_naming_preset: self
+                    .config
+                    .default_group_naming_preset
+                    .as_str()
+                    .into(),
+                logical_slots: vec![
+                    "proxy".into(),
+                    "final".into(),
+                    "gfw".into(),
+                    "cn".into(),
+                    "fallback".into(),
+                ],
+                supports_simulated_group_selection: true,
             }),
         }
     }
@@ -432,6 +457,9 @@ impl App {
             }
             Method::RoutingPolicy | Method::RoutingList => Ok(json!({
                 "default_policy": self.config.default_policy,
+                "default_routing_mode": self.config.default_routing_mode,
+                "default_group_naming_preset": self.config.default_group_naming_preset,
+                "group_naming_presets": GroupNamingPreset::all_presets_json(),
                 "fallback_probe_configured": self.config.fallback_probe.is_some(),
                 "policies": [
                     {
@@ -608,6 +636,9 @@ impl App {
             "user_name": user.map(|u| u.name.as_str()).unwrap_or(""),
             "phase": sub.phase,
             "policy": sub.policy,
+            "routing_mode": sub.routing_mode,
+            "group_naming_preset": sub.group_naming_preset,
+            "effective_group_naming_preset": sub.group_naming_preset.unwrap_or(self.config.default_group_naming_preset),
             "expires_at": expires_at,
             "indefinite": sub.expires_at == i64::MAX,
             "expired": sub.expires_at <= now,
@@ -1146,14 +1177,31 @@ impl App {
             Action::RoutingSetDefault => {
                 let p: DefaultPolicyPayload = parse_params(payload)?;
                 let next: PolicyName = p.policy.parse().map_err(validation_err)?;
+                let next_mode = p
+                    .routing_mode
+                    .as_deref()
+                    .map(|raw| raw.parse::<RoutingMode>().map_err(validation_err))
+                    .transpose()?;
+                let next_preset = p
+                    .group_naming_preset
+                    .as_deref()
+                    .map(|raw| raw.parse::<GroupNamingPreset>().map_err(validation_err))
+                    .transpose()?;
                 Ok(PlanImpact {
-                    summary: format!("Change default routing policy to {next}"),
+                    summary: format!("Update Hub default routing settings ({next})"),
                     affected_objects: vec!["hub:default_policy".into()],
                     affects_connections: false,
                     requires_restart: false,
-                    diff: json!({"from": self.config.default_policy, "to": next}),
+                    diff: json!({
+                        "policy_from": self.config.default_policy,
+                        "policy_to": next,
+                        "routing_mode_from": self.config.default_routing_mode,
+                        "routing_mode_to": next_mode.unwrap_or(self.config.default_routing_mode),
+                        "group_naming_preset_from": self.config.default_group_naming_preset,
+                        "group_naming_preset_to": next_preset.unwrap_or(self.config.default_group_naming_preset),
+                    }),
                     warnings: vec![
-                        "Changing the default policy applies only to new subscriptions; existing subscriptions are not modified.".into(),
+                        "Default policy/mode apply to new subscriptions; Hub default group naming preset applies immediately on next subscription fetch for subscriptions without an explicit override (zero URL or credential rotation).".into(),
                     ],
                 })
             }
@@ -1645,8 +1693,22 @@ impl App {
             Action::RoutingSetDefault => {
                 let p: DefaultPolicyPayload = parse_params(payload)?;
                 let policy: PolicyName = p.policy.parse().map_err(validation_err)?;
+                let routing_mode = p
+                    .routing_mode
+                    .as_deref()
+                    .map(|raw| raw.parse::<RoutingMode>().map_err(validation_err))
+                    .transpose()?;
+                let group_naming_preset = p
+                    .group_naming_preset
+                    .as_deref()
+                    .map(|raw| raw.parse::<GroupNamingPreset>().map_err(validation_err))
+                    .transpose()?;
                 let res = self
-                    .admin(Command::SetPolicyDefault { policy })
+                    .admin(Command::SetPolicyDefault {
+                        policy,
+                        routing_mode,
+                        group_naming_preset,
+                    })
                     .map_err(domain_err)?;
                 Ok((res, None, None))
             }
@@ -1904,6 +1966,10 @@ struct ProfilePayload {
     #[serde(default)]
     policy: Option<String>,
     #[serde(default)]
+    routing_mode: Option<String>,
+    #[serde(default)]
+    group_naming_preset: Option<String>,
+    #[serde(default)]
     overrides: Option<Vec<String>>,
     #[serde(default)]
     scope: Option<Vec<Scope>>,
@@ -1922,6 +1988,16 @@ impl ProfilePayload {
             .policy
             .as_deref()
             .map(|p| p.parse::<PolicyName>().map_err(validation_err))
+            .transpose()?;
+        let routing_mode = self
+            .routing_mode
+            .as_deref()
+            .map(|r| r.parse::<RoutingMode>().map_err(validation_err))
+            .transpose()?;
+        let group_naming_preset = self
+            .group_naming_preset
+            .as_deref()
+            .map(|g| g.parse::<GroupNamingPreset>().map_err(validation_err))
             .transpose()?;
         let overrides = self
             .overrides
@@ -1951,6 +2027,8 @@ impl ProfilePayload {
         };
         Ok(ProfileEdit {
             policy,
+            routing_mode,
+            group_naming_preset,
             overrides,
             scope: self.scope.clone(),
             groups,
@@ -1973,6 +2051,10 @@ struct OnboardPayload {
     #[serde(default)]
     policy: Option<String>,
     #[serde(default)]
+    routing_mode: Option<String>,
+    #[serde(default)]
+    group_naming_preset: Option<String>,
+    #[serde(default)]
     overrides: Option<Vec<String>>,
     #[serde(default)]
     scope: Option<Vec<Scope>>,
@@ -1988,6 +2070,8 @@ impl OnboardPayload {
     fn to_profile_edit(&self) -> Result<ProfileEdit, ErrorBody> {
         ProfilePayload {
             policy: self.policy.clone(),
+            routing_mode: self.routing_mode.clone(),
+            group_naming_preset: self.group_naming_preset.clone(),
             overrides: self.overrides.clone(),
             scope: self.scope.clone(),
             groups: self.groups.clone(),
@@ -2005,6 +2089,10 @@ struct SubCreatePayload {
     #[serde(default)]
     policy: Option<String>,
     #[serde(default)]
+    routing_mode: Option<String>,
+    #[serde(default)]
+    group_naming_preset: Option<String>,
+    #[serde(default)]
     overrides: Option<Vec<String>>,
     #[serde(default)]
     scope: Option<Vec<Scope>>,
@@ -2020,6 +2108,8 @@ impl SubCreatePayload {
     fn to_profile_edit(&self) -> Result<ProfileEdit, ErrorBody> {
         ProfilePayload {
             policy: self.policy.clone(),
+            routing_mode: self.routing_mode.clone(),
+            group_naming_preset: self.group_naming_preset.clone(),
             overrides: self.overrides.clone(),
             scope: self.scope.clone(),
             groups: self.groups.clone(),
@@ -2067,6 +2157,10 @@ fn default_true() -> bool {
 #[serde(deny_unknown_fields)]
 struct DefaultPolicyPayload {
     policy: String,
+    #[serde(default)]
+    routing_mode: Option<String>,
+    #[serde(default)]
+    group_naming_preset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2128,6 +2222,8 @@ mod tests {
             tls_ca: None,
             lease_secs: 600,
             default_policy: PolicyName::CnWhitelistV1,
+            default_routing_mode: RoutingMode::ClientManaged,
+            default_group_naming_preset: GroupNamingPreset::MinimalEn,
             fallback_probe: None,
             delivery_mode: None,
             delivery_schema: None,
