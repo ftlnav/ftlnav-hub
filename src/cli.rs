@@ -116,6 +116,8 @@ enum Action {
     },
     /// View or set the terminal language.
     Language { lang: Option<String> },
+    /// View or set the terminal side rail mode (on, off, outer-only, inner-only).
+    Rail { mode: Option<String> },
     /// Manage HTTPS certificates.
     Cert {
         #[command(subcommand)]
@@ -427,7 +429,7 @@ pub async fn run() -> Result<()> {
     let ask = interactive
         && !matches!(
             &options.action,
-            Some(Action::Config { .. } | Action::Language { .. } | Action::Serve)
+            Some(Action::Config { .. } | Action::Language { .. } | Action::Rail { .. } | Action::Serve)
         )
         && !matches!(&options.action, Some(Action::Init(flags)) if flags.yes);
     let cancellable = interactive && !matches!(&options.action, Some(Action::Serve));
@@ -492,6 +494,9 @@ async fn execute(options: Options) -> Result<Option<Value>> {
     if let Action::Language { lang } = &action {
         return ftlnav_ops::terminal::change_language(lang.as_deref(), prompt);
     }
+    if let Action::Rail { mode } = &action {
+        return ftlnav_ops::terminal::change_rail(mode.as_deref(), prompt);
+    }
     let instance = if matches!(&action, Action::Init(flags) if !flags.yes)
         && prompt
         && options.instance.is_none()
@@ -512,7 +517,9 @@ async fn execute(options: Options) -> Result<Option<Value>> {
         } => layout
             .profiles(profile)?
             .inspect(&inputs, &init_defaults())?,
-        Action::Language { .. } => unreachable!("handled before resolving the instance"),
+        Action::Language { .. } | Action::Rail { .. } => {
+            unreachable!("handled before resolving the instance")
+        }
         Action::Init(flags) => return initialize(&layout, profile, flags, prompt).await,
         Action::Status if !root.join("admin.sock").exists() => {
             if root.join("instance.json").exists() {
