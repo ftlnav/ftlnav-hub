@@ -429,7 +429,12 @@ pub async fn run() -> Result<()> {
     let ask = interactive
         && !matches!(
             &options.action,
-            Some(Action::Config { .. } | Action::Language { .. } | Action::Rail { .. } | Action::Serve)
+            Some(
+                Action::Config { .. }
+                    | Action::Language { .. }
+                    | Action::Rail { .. }
+                    | Action::Serve
+            )
         )
         && !matches!(&options.action, Some(Action::Init(flags)) if flags.yes);
     let cancellable = interactive && !matches!(&options.action, Some(Action::Serve));
