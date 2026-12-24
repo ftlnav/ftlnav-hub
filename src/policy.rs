@@ -572,7 +572,7 @@ fn client_host(value: &str) -> bool {
     value.parse::<IpAddr>().is_ok() || valid_domain(value)
 }
 
-fn endpoint_proxy(node: &Node) -> Result<(String, Proxy<'_>)> {
+fn validate_endpoint_display(node: &Node) -> Result<&str> {
     let endpoint = &node.endpoint;
     ensure!(
         endpoint.advertise_port != 0 && client_host(&endpoint.advertise_host),
@@ -585,12 +585,12 @@ fn endpoint_proxy(node: &Node) -> Result<(String, Proxy<'_>)> {
             && !display.chars().any(char::is_control),
         "invalid endpoint display name"
     );
-    let name = format!(
-        "{} · {}/{}",
-        display,
-        node.pair_id.simple(),
-        endpoint.endpoint_id.simple()
-    );
+    Ok(display)
+}
+
+fn endpoint_proxy<'a>(node: &'a Node, name: String) -> Result<(String, Proxy<'a>)> {
+    let endpoint = &node.endpoint;
+    let _ = validate_endpoint_display(node)?;
     let server = &endpoint.advertise_host;
     let port = endpoint.advertise_port;
     let proxy = match (&endpoint.parameters, &node.credential) {
@@ -687,9 +687,37 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
         "invalid subscription token"
     );
     ensure!(profile.nodes.len() <= 512, "too many subscriber endpoints");
-    let mut proxies = Vec::new();
-    let mut names = Vec::new();
-    let mut scoped_names = BTreeMap::<Scope, String>::new();
+    let gn = if profile.routing_mode == RoutingMode::ClientManaged {
+        profile.group_naming_preset.names()
+    } else {
+        GroupNamingPreset::MinimalEn.names()
+    };
+    let reserved_exact: BTreeSet<&str> =
+        BTreeSet::from([gn.proxy, gn.final_group, gn.gfw, gn.cn, gn.fallback]);
+    let reserved_upper: BTreeSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "GLOBAL",
+        "PASS",
+        "COMPATIBLE",
+        "PROXY",
+        "FINAL",
+        "GFW",
+        "CN",
+        "FTL-FALLBACK",
+        gn.proxy,
+        gn.final_group,
+        gn.gfw,
+        gn.cn,
+        gn.fallback,
+    ]
+    .into_iter()
+    .map(str::to_ascii_uppercase)
+    .collect();
+
+    let mut ready_nodes = Vec::new();
+    let mut display_counts = BTreeMap::<&str, usize>::new();
     let mut seen = BTreeSet::new();
     for node in profile.nodes {
         if !node.endpoint.enabled || node.endpoint.health != EndpointHealth::Ready {
@@ -699,7 +727,39 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
             seen.insert((node.pair_id, node.endpoint.endpoint_id)),
             "duplicate subscriber endpoint"
         );
-        let (name, proxy) = endpoint_proxy(node)?;
+        let display = validate_endpoint_display(node)?;
+        *display_counts.entry(display).or_insert(0) += 1;
+        ready_nodes.push((node, display));
+    }
+
+    let mut proxies = Vec::new();
+    let mut names = Vec::new();
+    let mut used_names = BTreeSet::<String>::new();
+    let mut next_ordinal = BTreeMap::<&str, usize>::new();
+    let mut scoped_names = BTreeMap::<Scope, String>::new();
+    for (node, display) in ready_nodes {
+        let is_reserved = reserved_exact.contains(display)
+            || reserved_upper.contains(&display.to_ascii_uppercase());
+        let chosen = if display_counts.get(display).copied().unwrap_or(0) == 1
+            && !is_reserved
+            && !used_names.contains(display)
+        {
+            display.to_owned()
+        } else {
+            let counter = next_ordinal.entry(display).or_insert(0);
+            loop {
+                *counter += 1;
+                let candidate = format!("{display} #{}", *counter);
+                if !reserved_exact.contains(candidate.as_str())
+                    && !reserved_upper.contains(&candidate.to_ascii_uppercase())
+                    && !used_names.contains(&candidate)
+                {
+                    break candidate;
+                }
+            }
+        };
+        used_names.insert(chosen.clone());
+        let (name, proxy) = endpoint_proxy(node, chosen)?;
         scoped_names.insert(
             Scope {
                 pair: node.pair_id,
@@ -714,11 +774,6 @@ pub fn render(profile: Profile<'_>) -> Result<String> {
         !names.is_empty(),
         "no active proxy endpoints for this subscription"
     );
-    let gn = if profile.routing_mode == RoutingMode::ClientManaged {
-        profile.group_naming_preset.names()
-    } else {
-        GroupNamingPreset::MinimalEn.names()
-    };
     let mut proxy_groups = Vec::new();
     let mut selectable = names.clone();
     if let Some(probe) = profile.fallback_probe {
