@@ -49,15 +49,19 @@ impl App {
             .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_owned()))
     }
 
-    /// Deterministic revision digest over authoritative Hub config, SQLite
-    /// state snapshot, and active rules manifest pointer. Any CLI/TUI or v2
-    /// write immediately advances this revision.
+    /// Deterministic revision digest over authoritative Hub config, domain
+    /// state snapshot (excluding volatile background heartbeat and lease
+    /// renewal timestamps), and active rules manifest pointer. Any CLI/TUI,
+    /// v2 write, or meaningful federation change immediately advances this revision.
     pub(crate) fn state_revision(&self) -> String {
         let cfg = serde_json::to_vec(&self.config).unwrap_or_default();
-        let data = serde_json::to_vec(&self.data).unwrap_or_default();
+        let fed =
+            serde_json::to_vec(&self.data.federation.revision_fingerprint()).unwrap_or_default();
+        let acc =
+            serde_json::to_vec(&self.data.accounts.revision_fingerprint()).unwrap_or_default();
         let rules_ptr =
             fs::read(self.database.root().join("rules/current.json")).unwrap_or_default();
-        v2::revision_hash(&[b"hub-v2", &cfg, &data, &rules_ptr])
+        v2::revision_hash(&[b"hub-v2", &cfg, &fed, &acc, &rules_ptr])
     }
 
     pub(crate) fn v2_capabilities(&self) -> CapabilitiesResult {
@@ -2624,6 +2628,260 @@ mod tests {
             assert!(!diag.contains(tok));
             assert!(!sublist.contains(tok));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_federation_heartbeat_sync_preserves_state_revision_for_pending_plans() {
+        use ftlnav_spec::{
+            AppliedAuthorization, AppliedState, ClientParameters, ConnectionDisposition, Endpoint,
+            Grant, PairBegin, PairConfirm, Protocol, ProxyCredential, Secret, SyncRequest, VERSION,
+        };
+
+        let (dir, mut app) = test_app();
+        app.config.lease_secs = 60;
+        let mut coord = OperationCoordinator::open(&dir);
+
+        // Establish an active Hub <-> Outpost pair with 1 Hysteria2 endpoint.
+        let inv = app
+            .data
+            .federation
+            .issue(app.config.hub_id, &app.config.origin)
+            .unwrap();
+        let outpost_id = Uuid::new_v4();
+        let raw_token = federation::new_token().unwrap();
+        let token_digest = hex::encode(Sha256::digest(hex::decode(&raw_token.0).unwrap()));
+        let status = app
+            .begin(PairBegin {
+                version: VERSION,
+                hub_id: app.config.hub_id,
+                outpost_id,
+                attempt_id: Uuid::new_v4(),
+                invitation: inv.invitation,
+                token_digest,
+                protocols: vec![Protocol::Hysteria2],
+            })
+            .unwrap();
+        let pair_id = status.pair_id;
+        app.admin(Command::Approve {
+            id: pair_id,
+            code: status.comparison_code,
+        })
+        .unwrap();
+
+        let ep_id = Uuid::new_v4();
+        let grant = Grant {
+            pair_id,
+            grant_id: Uuid::new_v4(),
+            revision: 1,
+            enabled: true,
+            allowed_endpoint_ids: vec![ep_id],
+            max_authorizations: 16,
+            expires_at: federation::now() + 86_400,
+        };
+        let ep = Endpoint {
+            endpoint_id: ep_id,
+            display_name: "Bay 94 Hy2".into(),
+            advertise_host: "outpost.example.test".into(),
+            advertise_port: 28443,
+            enabled: true,
+            health: ftlnav_spec::EndpointHealth::Ready,
+            parameters: ClientParameters::Hysteria2 {
+                server_name: "outpost.example.test".into(),
+            },
+        };
+        app.confirm(
+            pair_id,
+            &raw_token.0,
+            PairConfirm {
+                version: VERSION,
+                hub_id: app.config.hub_id,
+                outpost_id,
+                grant: grant.clone(),
+                endpoints: vec![ep.clone()],
+            },
+        )
+        .unwrap();
+        let sync1 = app
+            .sync(
+                pair_id,
+                &raw_token.0,
+                SyncRequest {
+                    version: VERSION,
+                    hub_id: app.config.hub_id,
+                    outpost_id,
+                    pair_id,
+                    activate: true,
+                    terminated: false,
+                    grant: grant.clone(),
+                    endpoint_revision: 1,
+                    endpoints: vec![ep.clone()],
+                    acknowledged_revision: 0,
+                    applied: vec![],
+                },
+            )
+            .unwrap();
+
+        // Onboard user/device/subscription and publish initial credential via sync.
+        let onboarded = app
+            .admin(Command::Onboard {
+                user: None,
+                user_name: Some("Jerry".into()),
+                device: None,
+                device_name: Some("ZenBook Duo".into()),
+                profile: ProfileEdit {
+                    scope: Some(vec![Scope {
+                        pair: pair_id,
+                        endpoint: ep_id,
+                    }]),
+                    ..ProfileEdit::default()
+                },
+            })
+            .unwrap();
+        let sub_id: Uuid = serde_json::from_value(onboarded["subscription_id"].clone()).unwrap();
+        let sync2 = app
+            .sync(
+                pair_id,
+                &raw_token.0,
+                SyncRequest {
+                    version: VERSION,
+                    hub_id: app.config.hub_id,
+                    outpost_id,
+                    pair_id,
+                    activate: false,
+                    terminated: false,
+                    grant: grant.clone(),
+                    endpoint_revision: 1,
+                    endpoints: vec![ep.clone()],
+                    acknowledged_revision: sync1.desired_revision,
+                    applied: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(sync2.desired.len(), 1);
+        let authz_id = sync2.desired[0].authz_id;
+        let cred = ProxyCredential::Hysteria2 {
+            password: Secret("11".repeat(32)),
+        };
+        let sync3 = app
+            .sync(
+                pair_id,
+                &raw_token.0,
+                SyncRequest {
+                    version: VERSION,
+                    hub_id: app.config.hub_id,
+                    outpost_id,
+                    pair_id,
+                    activate: false,
+                    terminated: false,
+                    grant: grant.clone(),
+                    endpoint_revision: 1,
+                    endpoints: vec![ep.clone()],
+                    acknowledged_revision: sync2.desired_revision,
+                    applied: vec![AppliedAuthorization {
+                        authz_id,
+                        endpoint_id: ep_id,
+                        generation: 1,
+                        status: AppliedState::Applied,
+                        existing_connections: ConnectionDisposition::NotApplicable,
+                        credential: Some(cred.clone()),
+                        error_code: None,
+                        observed_at: federation::now(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Operator opens Confirmation Modal (creates a plan for SubscriptionRotateUrl).
+        let now_u = v2::now_unix();
+        let rev_planned = app.state_revision();
+        let plan_params = PlanParams {
+            actor_id: "owner".into(),
+            session_id: "sess-1".into(),
+            action: Action::SubscriptionRotateUrl,
+            resource_id: Some(sub_id.to_string()),
+            if_revision: Some(rev_planned.clone()),
+            if_digest: None,
+            idempotency_key: "idem-rot-heartbeat".into(),
+            payload: json!({}),
+        };
+        let impact = app
+            .v2_plan(
+                plan_params.action,
+                plan_params.resource_id.as_deref(),
+                &plan_params.payload,
+            )
+            .unwrap();
+        let plan = coord
+            .create_plan(&plan_params, &rev_planned, None, impact, now_u)
+            .unwrap();
+
+        // Force volatile binding.lease_until renewal + Pair.last_seen + observed_at heartbeat!
+        app.data
+            .accounts
+            .subscriptions
+            .get_mut(&sub_id)
+            .unwrap()
+            .bindings[0]
+            .lease_until = federation::now();
+        let _ = app
+            .sync(
+                pair_id,
+                &raw_token.0,
+                SyncRequest {
+                    version: VERSION,
+                    hub_id: app.config.hub_id,
+                    outpost_id,
+                    pair_id,
+                    activate: false,
+                    terminated: false,
+                    grant: grant.clone(),
+                    endpoint_revision: 1,
+                    endpoints: vec![ep],
+                    acknowledged_revision: sync3.desired_revision,
+                    applied: vec![AppliedAuthorization {
+                        authz_id,
+                        endpoint_id: ep_id,
+                        generation: 1,
+                        status: AppliedState::Applied,
+                        existing_connections: ConnectionDisposition::NotApplicable,
+                        credential: Some(cred),
+                        error_code: None,
+                        observed_at: federation::now() + 1,
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Authoritative state_revision MUST NOT drift on background heartbeat/lease renewal!
+        assert_eq!(app.state_revision(), rev_planned);
+
+        // Operator clicks Confirm -> commit succeeds cleanly with zero false revision_conflict!
+        let commit_params = CommitParams {
+            actor_id: "owner".into(),
+            session_id: "sess-1".into(),
+            plan_id: plan.plan_id,
+            idempotency_key: "idem-rot-heartbeat".into(),
+            expected_revision: Some(rev_planned.clone()),
+            expected_digest: None,
+            confirm: true,
+        };
+        let CommitReady::Execute(ticket) = coord
+            .prepare_commit(&commit_params, &app.state_revision(), None, now_u + 10)
+            .expect("heartbeat sync must not trigger revision_conflict")
+        else {
+            panic!("expected CommitReady::Execute");
+        };
+        let (_summary, _delivery, _) = app
+            .v2_execute_sync(
+                ticket.action,
+                ticket.resource_id.as_deref(),
+                &ticket.payload,
+            )
+            .unwrap();
+        // Real domain mutation immediately advances state_revision!
+        assert_ne!(app.state_revision(), rev_planned);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

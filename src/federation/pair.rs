@@ -545,6 +545,57 @@ impl Pair {
         }
         Some((endpoint.clone(), evidence.result.credential.clone()?))
     }
+
+    pub(super) fn revision_fingerprint(&self) -> serde_json::Value {
+        let authorizations: Vec<_> = self
+            .authorizations
+            .iter()
+            .map(|(id, item)| {
+                (
+                    id,
+                    item.grant_id,
+                    item.endpoint_id,
+                    item.state,
+                    item.generation,
+                )
+            })
+            .collect();
+        let applied: Vec<_> = self
+            .applied
+            .iter()
+            .map(|(id, ev)| {
+                (
+                    id,
+                    ev.result.endpoint_id,
+                    ev.result.generation,
+                    ev.result.status,
+                    &ev.result.credential,
+                    &ev.result.error_code,
+                    ev.result.existing_connections,
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "id": self.id,
+            "hub_id": self.hub_id,
+            "outpost_id": self.outpost_id,
+            "attempt_id": self.attempt_id,
+            "token_digest": hex::encode(self.token_digest),
+            "token_enabled": self.token_enabled,
+            "protocols": self.protocols,
+            "state": self.state,
+            "comparison_code": self.comparison_code,
+            "pending_until": self.pending_until,
+            "hub_approved": self.hub_approved,
+            "grant": self.grant,
+            "endpoints": self.endpoints,
+            "endpoint_protocols": self.endpoint_protocols,
+            "endpoint_revision": self.endpoint_revision,
+            "revocation_confirmed": self.revocation_confirmed,
+            "authorizations": authorizations,
+            "applied": applied,
+        })
+    }
 }
 
 fn valid_host(name: &str) -> bool {

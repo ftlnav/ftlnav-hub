@@ -154,6 +154,32 @@ fn hex_32(input: &str) -> Option<[u8; 32]> {
 }
 
 impl Federation {
+    pub fn revision_fingerprint(&self) -> serde_json::Value {
+        let invitations: Vec<_> = self
+            .invitations
+            .iter()
+            .map(|(id, inv)| {
+                (
+                    id,
+                    hex::encode(inv.digest),
+                    inv.hub_id,
+                    inv.expires_at,
+                    inv.reserved_pair,
+                    inv.cancelled,
+                )
+            })
+            .collect();
+        let pairs: Vec<_> = self
+            .pairs
+            .values()
+            .map(Pair::revision_fingerprint)
+            .collect();
+        serde_json::json!({
+            "invitations": invitations,
+            "pairs": pairs,
+        })
+    }
+
     pub fn issue(&mut self, hub_id: Uuid, origin: &str) -> anyhow::Result<InvitationReceipt> {
         let instant = now();
         self.invitations.retain(|_, invitation| {
