@@ -73,11 +73,13 @@ fn renders_typed_proxies_and_preserves_rule_precedence() -> Result<()> {
     assert_eq!(yaml["proxy-groups"][2]["type"].as_str(), Some("url-test"));
     assert!(yaml.get("tun").is_none());
     assert_eq!(yaml["proxies"][0]["type"].as_str(), Some("hysteria2"));
+    assert_eq!(yaml["proxies"][0]["name"].as_str(), Some("合成入口 #1"));
     assert_eq!(
         yaml["proxies"][0]["skip-cert-verify"].as_bool(),
         Some(false)
     );
     assert_eq!(yaml["proxies"][1]["type"].as_str(), Some("vless"));
+    assert_eq!(yaml["proxies"][1]["name"].as_str(), Some("合成入口 #2"));
     assert_eq!(
         yaml["proxies"][1]["flow"].as_str(),
         Some("xtls-rprx-vision")
@@ -221,6 +223,68 @@ fn client_managed_renders_all_four_naming_presets_and_preserves_overrides() -> R
             rules.last().copied(),
             Some(format!("MATCH,{}", gn.final_group).as_str())
         );
+        assert_eq!(yaml["proxies"][0]["name"].as_str(), Some("合成入口"));
     }
+    Ok(())
+}
+
+#[test]
+fn unique_endpoint_display_names_omit_uuid_suffixes_and_reserved_names_disambiguate() -> Result<()>
+{
+    let origin = Url::parse("https://hub.example.test:18444/")?;
+    let token = Secret("c".repeat(64));
+    let mut n1 = node(
+        ClientParameters::Hysteria2 {
+            server_name: "bay94.example.test".into(),
+        },
+        ProxyCredential::Hysteria2 {
+            password: Secret("synthetic-1".into()),
+        },
+    );
+    n1.endpoint.display_name = "Bay 94 Hysteria2".into();
+    let mut n2 = node(
+        ClientParameters::VlessReality {
+            server_name: "bay94.example.test".into(),
+            public_key: "a".repeat(43),
+            short_id: "12345678".into(),
+        },
+        ProxyCredential::VlessReality {
+            uuid: Uuid::new_v4(),
+        },
+    );
+    n2.endpoint.display_name = "Bay 94 VLESS+REALITY".into();
+    let mut n3 = node(
+        ClientParameters::Hysteria2 {
+            server_name: "pad327.example.test".into(),
+        },
+        ProxyCredential::Hysteria2 {
+            password: Secret("synthetic-2".into()),
+        },
+    );
+    n3.endpoint.display_name = "PROXY".into();
+
+    let output = render(Profile {
+        hub_id: Uuid::new_v4(),
+        subscription_id: Uuid::new_v4(),
+        origin: &origin,
+        token: &token,
+        policy: PolicyName::CnWhitelistV1,
+        routing_mode: RoutingMode::ClientManaged,
+        group_naming_preset: GroupNamingPreset::MinimalEn,
+        overrides: &[],
+        groups: &[],
+        nodes: &[n1, n2, n3],
+        fallback_probe: None,
+    })?;
+    let yaml: Value = serde_yaml::from_str(&output)?;
+    assert_eq!(
+        yaml["proxies"][0]["name"].as_str(),
+        Some("Bay 94 Hysteria2")
+    );
+    assert_eq!(
+        yaml["proxies"][1]["name"].as_str(),
+        Some("Bay 94 VLESS+REALITY")
+    );
+    assert_eq!(yaml["proxies"][2]["name"].as_str(), Some("PROXY #1"));
     Ok(())
 }
