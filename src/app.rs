@@ -649,6 +649,81 @@ impl App {
         index
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn telemetry_topology_context(
+        &self,
+    ) -> (
+        std::collections::BTreeMap<String, AuthzAttribution>,
+        Vec<serde_json::Value>,
+        std::collections::BTreeMap<String, (String, String, String, Option<(String, u16)>)>,
+    ) {
+        let attribution = self.telemetry_attribution_index();
+        let known_devices: Vec<serde_json::Value> = self
+            .data
+            .accounts
+            .devices
+            .values()
+            .filter(|d| !d.revoked)
+            .map(|d| {
+                let user_name = self
+                    .data
+                    .accounts
+                    .users
+                    .get(&d.user)
+                    .map(|u| u.name.as_str())
+                    .unwrap_or("");
+                serde_json::json!({
+                    "device_id": d.id.to_string(),
+                    "device_name": d.name,
+                    "user_id": d.user.to_string(),
+                    "user_name": user_name,
+                    "enabled": self.data.accounts.device_enabled(d.id),
+                })
+            })
+            .collect();
+
+        // Map pair_id -> first endpoint display name & advertise host/port from federation catalog
+        let mut pair_ep_info: std::collections::BTreeMap<Uuid, (String, String, u16)> =
+            std::collections::BTreeMap::new();
+        for (pair_id, _grant, ep) in self.data.federation.catalog() {
+            pair_ep_info.entry(pair_id).or_insert_with(|| {
+                let clean_name = ep
+                    .display_name
+                    .trim_end_matches(" Hysteria2")
+                    .trim_end_matches(" VLESS+REALITY")
+                    .trim_end_matches(" VLESS")
+                    .trim()
+                    .to_owned();
+                (clean_name, ep.advertise_host, ep.advertise_port)
+            });
+        }
+
+        let mut outpost_meta = std::collections::BTreeMap::new();
+        for p in self.data.federation.list() {
+            let outpost_uuid = p.status.outpost_id;
+            let out_str = outpost_uuid.to_string();
+            let pair_str = p.status.pair_id.to_string();
+            let status_str = serde_json::to_value(p.status.status)
+                .ok()
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .unwrap_or_else(|| "unknown".into());
+            let (friendly_name, adv) = match pair_ep_info.get(&p.status.pair_id) {
+                Some((n, host, port)) if !n.is_empty() => (n.clone(), Some((host.clone(), *port))),
+                Some((_, host, port)) => (
+                    format!("Outpost {}", &out_str[..8.min(out_str.len())]),
+                    Some((host.clone(), *port)),
+                ),
+                None => (
+                    format!("Outpost {}", &out_str[..8.min(out_str.len())]),
+                    None,
+                ),
+            };
+            outpost_meta.insert(out_str, (pair_str, friendly_name, status_str, adv));
+        }
+
+        (attribution, known_devices, outpost_meta)
+    }
+
     pub fn profile_with_meta(
         &self,
         secret: &str,
