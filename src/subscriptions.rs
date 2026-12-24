@@ -152,6 +152,41 @@ pub fn name(value: &str) -> Result<String> {
 }
 
 impl Accounts {
+    pub fn revision_fingerprint(&self) -> serde_json::Value {
+        let subscriptions: Vec<_> = self
+            .subscriptions
+            .iter()
+            .map(|(id, sub)| {
+                let bindings: Vec<_> = sub
+                    .bindings
+                    .iter()
+                    .map(|b| (&b.scope, b.id, b.generation, b.retired, b.grant))
+                    .collect();
+                serde_json::json!({
+                    "id": id,
+                    "device": sub.device,
+                    "policy": sub.policy,
+                    "routing_mode": sub.routing_mode,
+                    "group_naming_preset": sub.group_naming_preset,
+                    "overrides": sub.overrides,
+                    "groups": sub.groups,
+                    "scope": sub.scope,
+                    "expires_at": sub.expires_at,
+                    "phase": sub.phase,
+                    "url_generation": sub.url_generation,
+                    "delivery_mode": sub.delivery_mode,
+                    "digest": hex::encode(sub.digest),
+                    "bindings": bindings,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "users": self.users,
+            "devices": self.devices,
+            "subscriptions": subscriptions,
+        })
+    }
+
     pub fn add_user(&mut self, value: &str) -> Result<User> {
         let user = User {
             id: Uuid::new_v4(),
