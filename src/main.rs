@@ -7,6 +7,8 @@ mod config;
 #[cfg(target_os = "linux")]
 mod federation;
 #[cfg(target_os = "linux")]
+mod geoip;
+#[cfg(target_os = "linux")]
 mod policy;
 #[cfg(target_os = "linux")]
 mod rule_tasks;

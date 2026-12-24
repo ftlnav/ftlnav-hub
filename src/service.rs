@@ -71,6 +71,8 @@ struct Shared {
     reveal_rate: Mutex<std::collections::VecDeque<i64>>,
     public_requests: Semaphore,
     telemetry: Mutex<TelemetryStore>,
+    geoip: Arc<crate::geoip::GeoIpResolver>,
+    peer_geo_presence: Mutex<std::collections::BTreeMap<String, Value>>,
 }
 
 fn telemetry_max_storage_bytes() -> u64 {
@@ -129,6 +131,7 @@ pub async fn run(root: &Path) -> Result<()> {
     let unix = local_listener(&local_path)?;
     let _socket_cleanup = SocketCleanup(local_path);
     let telemetry_store = open_telemetry_store(root)?;
+    let geoip = crate::geoip::GeoIpResolver::open(root);
     let shared = Arc::new(Shared {
         root: root.to_owned(),
         app: Mutex::new(app),
@@ -138,6 +141,8 @@ pub async fn run(root: &Path) -> Result<()> {
         reveal_rate: Mutex::new(std::collections::VecDeque::new()),
         public_requests: Semaphore::new(64),
         telemetry: Mutex::new(telemetry_store),
+        geoip,
+        peer_geo_presence: Mutex::new(std::collections::BTreeMap::new()),
     });
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let retention_shared = shared.clone();
@@ -326,18 +331,37 @@ async fn telemetry_ingest(
         return Err(fault(StatusCode::FORBIDDEN, ErrorCode::ScopeDenied));
     }
 
+    let mut geo_updates: Vec<(String, Value)> = Vec::new();
     let (accepted_buckets, duplicate_buckets) = {
         let mut store = shared.telemetry.lock().await;
-        let res = store
-            .ingest_remote_buckets(&accepted_candidates, now_ts)
-            .map_err(|_| fault(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Unavailable))?;
+        let res = if accepted_candidates.is_empty() {
+            (0, 0)
+        } else {
+            store
+                .ingest_remote_buckets(&accepted_candidates, now_ts)
+                .map_err(|_| fault(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Unavailable))?
+        };
         for ev in &batch.events {
+            if ev.category == "geo_presence" {
+                if let Some(detail) = &ev.detail
+                    && let Ok(parsed) = serde_json::from_str::<Value>(detail)
+                {
+                    geo_updates.push((outpost_str.clone(), parsed));
+                }
+                continue;
+            }
             let mut sanitized = ev.clone();
             sanitized.pair_id = Some(id.to_string());
             let _ = store.record_event(sanitized);
         }
         res
     };
+    if !geo_updates.is_empty() {
+        let mut pg = shared.peer_geo_presence.lock().await;
+        for (oid, val) in geo_updates {
+            pg.insert(oid, val);
+        }
+    }
 
     Ok(Json(FederationTelemetryAck {
         version: TELEMETRY_FEDERATION_VERSION,
@@ -1324,7 +1348,8 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
         }
         Method::TelemetrySnapshot => {
             let now_ts = crate::federation::now();
-            let attribution = shared.app.lock().await.telemetry_attribution_index();
+            let (attribution, known_devices, outpost_meta) =
+                shared.app.lock().await.telemetry_topology_context();
             let mut snap = shared
                 .telemetry
                 .lock()
@@ -1332,7 +1357,12 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 .snapshot(now_ts, None)
                 .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "telemetry snapshot failed"))?;
 
-            // Attribute per-authorization traffic strictly to Hub's own users, logical devices, and subscriptions.
+            let pair_to_outpost: std::collections::BTreeMap<String, String> = outpost_meta
+                .iter()
+                .map(|(out_id, (pair_id, _, _, _))| (pair_id.clone(), out_id.clone()))
+                .collect();
+
+            // Attribute per-authorization traffic strictly to Hub's own users, logical devices, subscriptions, AND specific Outposts.
             struct DeviceAgg {
                 name: String,
                 user_id: String,
@@ -1342,10 +1372,24 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 u_24: u64,
                 d_24: u64,
             }
+            struct DeviceOutpostAgg {
+                device_name: String,
+                user_id: String,
+                user_name: String,
+                pair_id: String,
+                u_bps: f64,
+                d_bps: f64,
+                u_24: u64,
+                d_24: u64,
+            }
             let mut by_user: std::collections::BTreeMap<String, (String, f64, f64, u64, u64)> =
                 std::collections::BTreeMap::new();
             let mut by_device: std::collections::BTreeMap<String, DeviceAgg> =
                 std::collections::BTreeMap::new();
+            let mut by_device_outpost: std::collections::BTreeMap<
+                (String, String),
+                DeviceOutpostAgg,
+            > = std::collections::BTreeMap::new();
             let mut by_sub: std::collections::BTreeMap<
                 String,
                 (String, String, f64, f64, u64, u64),
@@ -1401,6 +1445,25 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                         de.u_24 += u_24;
                         de.d_24 += d_24;
 
+                        if let Some(outpost_id) = pair_to_outpost.get(&attr.pair_id) {
+                            let doe = by_device_outpost
+                                .entry((attr.device_id.clone(), outpost_id.clone()))
+                                .or_insert_with(|| DeviceOutpostAgg {
+                                    device_name: attr.device_name.clone(),
+                                    user_id: attr.user_id.clone(),
+                                    user_name: attr.user_name.clone(),
+                                    pair_id: attr.pair_id.clone(),
+                                    u_bps: 0.0,
+                                    d_bps: 0.0,
+                                    u_24: 0,
+                                    d_24: 0,
+                                });
+                            doe.u_bps += u_bps;
+                            doe.d_bps += d_bps;
+                            doe.u_24 += u_24;
+                            doe.d_24 += d_24;
+                        }
+
                         let se = by_sub
                             .entry(attr.subscription_id.clone())
                             .or_insert_with(|| {
@@ -1413,6 +1476,72 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     } else {
                         unattributed_up += u_24;
                         unattributed_down += d_24;
+                    }
+                }
+            }
+
+            // Build Outpost directory (with real DNS+MMDB GeoIP for every federated Outpost!) and merged client origins
+            let peer_geo_snapshot = shared.peer_geo_presence.lock().await.clone();
+            let mut outpost_directory = Vec::with_capacity(outpost_meta.len());
+            let mut merged_client_origins = Vec::new();
+            for (out_id, (pair_id, friendly_name, status_str, adv)) in &outpost_meta {
+                let pushed_geo = peer_geo_snapshot
+                    .get(out_id)
+                    .and_then(|v| v.get("outpost_geo"))
+                    .filter(|v| !v.is_null())
+                    .cloned();
+                let resolved_geo = if pushed_geo.is_some() {
+                    pushed_geo
+                } else if let Some((host, port)) = adv {
+                    shared
+                        .geoip
+                        .resolve_host_info(host, *port)
+                        .await
+                        .and_then(|g| serde_json::to_value(g).ok())
+                } else {
+                    None
+                };
+                outpost_directory.push(serde_json::json!({
+                    "outpost_instance_id": out_id,
+                    "pair_id": pair_id,
+                    "name": friendly_name,
+                    "status": status_str,
+                    "advertise_host": adv.as_ref().map(|(h, _)| h.as_str()),
+                    "geo": resolved_geo,
+                }));
+
+                if let Some(origins) = peer_geo_snapshot
+                    .get(out_id)
+                    .and_then(|v| v.get("client_origins"))
+                    .and_then(|v| v.as_array())
+                {
+                    for orig in origins {
+                        let last_seen = orig
+                            .get("last_seen_ts")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        if now_ts.saturating_sub(last_seen) > 1_200 {
+                            continue;
+                        }
+                        let mut enriched = orig.clone();
+                        if let Some(eo) = enriched.as_object_mut() {
+                            eo.insert("outpost_instance_id".into(), serde_json::json!(out_id));
+                            eo.insert("outpost_name".into(), serde_json::json!(friendly_name));
+                            if let Some(aid) = eo
+                                .get("authorization_id")
+                                .and_then(|v| v.as_str())
+                                .map(ToOwned::to_owned)
+                                && let Some(attr) = attribution.get(&aid)
+                            {
+                                eo.insert("device_id".into(), serde_json::json!(attr.device_id));
+                                eo.insert(
+                                    "device_name".into(),
+                                    serde_json::json!(attr.device_name),
+                                );
+                                eo.insert("user_name".into(), serde_json::json!(attr.user_name));
+                            }
+                        }
+                        merged_client_origins.push(enriched);
                     }
                 }
             }
@@ -1485,6 +1614,40 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                             })
                             .collect(),
                     ),
+                );
+                obj.insert(
+                    "by_device_outpost".into(),
+                    serde_json::Value::Array(
+                        by_device_outpost
+                            .into_iter()
+                            .map(|((did, oid), d)| {
+                                serde_json::json!({
+                                    "device_id": did,
+                                    "device_name": d.device_name,
+                                    "user_id": d.user_id,
+                                    "user_name": d.user_name,
+                                    "outpost_instance_id": oid,
+                                    "pair_id": d.pair_id,
+                                    "upload_bps": (d.u_bps * 100.0).round() / 100.0,
+                                    "download_bps": (d.d_bps * 100.0).round() / 100.0,
+                                    "upload_bytes_24h": d.u_24,
+                                    "download_bytes_24h": d.d_24,
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "known_devices".into(),
+                    serde_json::Value::Array(known_devices),
+                );
+                obj.insert(
+                    "outpost_directory".into(),
+                    serde_json::Value::Array(outpost_directory),
+                );
+                obj.insert(
+                    "client_origins".into(),
+                    serde_json::Value::Array(merged_client_origins),
                 );
                 obj.insert(
                     "unattributed_bytes_24h".into(),
@@ -1817,6 +1980,8 @@ mod conditional_tests {
             reveal_rate: Mutex::new(std::collections::VecDeque::new()),
             public_requests: Semaphore::new(16),
             telemetry: Mutex::new(open_telemetry_store(dir).unwrap()),
+            geoip: crate::geoip::GeoIpResolver::open(dir),
+            peer_geo_presence: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
