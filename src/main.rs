@@ -9,6 +9,8 @@ mod federation;
 #[cfg(target_os = "linux")]
 mod geoip;
 #[cfg(target_os = "linux")]
+mod native_pairing;
+#[cfg(target_os = "linux")]
 mod policy;
 #[cfg(target_os = "linux")]
 mod rule_tasks;

@@ -59,9 +59,11 @@ impl App {
             serde_json::to_vec(&self.data.federation.revision_fingerprint()).unwrap_or_default();
         let acc =
             serde_json::to_vec(&self.data.accounts.revision_fingerprint()).unwrap_or_default();
+        let pilot =
+            serde_json::to_vec(&self.pilot_pairing.revision_fingerprint()).unwrap_or_default();
         let rules_ptr =
             fs::read(self.database.root().join("rules/current.json")).unwrap_or_default();
-        v2::revision_hash(&[b"hub-v2", &cfg, &fed, &acc, &rules_ptr])
+        v2::revision_hash(&[b"hub-v2", &cfg, &fed, &acc, &pilot, &rules_ptr])
     }
 
     pub(crate) fn v2_capabilities(&self) -> CapabilitiesResult {
@@ -101,6 +103,7 @@ impl App {
                 Method::TelemetrySnapshot,
                 Method::TelemetrySeries,
                 Method::TelemetryEvents,
+                Method::PilotPairingList,
             ],
             write_actions: Action::hub_supported().to_vec(),
             controlled_cli_only: vec![
@@ -122,13 +125,17 @@ impl App {
                 supports_import: true,
                 supports_mode_change: true,
                 supports_managed_export: true,
-                supported_clients: Some(vec!["clash".into()]),
+                supported_clients: Some(vec!["clash".into(), "pilot".into()]),
                 pilot_pairing: Some(PilotPairingCapabilities {
-                    status: "SPEC_FROZEN_NOT_IMPLEMENTED".into(),
+                    status: "ready".into(),
                     spec_version: 1,
                     uri_scheme: "<origin>/pair#<base64url(JCS(invitation))>".into(),
                     max_bytes: 2048,
                     ttl_secs: 600,
+                    hub_id: Some(self.config.hub_id.to_string()),
+                    hub_origin: Some(self.config.origin.clone()),
+                    hub_verify_key: Some(self.pilot_pairing.hub_verify_key().to_string()),
+                    hub_key_fingerprint: Some(self.pilot_pairing.hub_key_fingerprint().to_string()),
                 }),
             }),
             routing_trace: Some(RoutingTraceCapabilities {
@@ -137,6 +144,7 @@ impl App {
                 supports_step_trace: true,
             }),
             live_flows: None,
+            geo_location: None,
             client_routing: Some(ClientRoutingCapabilities {
                 api_version: 1,
                 supported_routing_modes: vec!["client_managed".into(), "hub_locked".into()],
@@ -615,6 +623,11 @@ impl App {
                 ErrorCode::NotSupported,
                 "this method is only supported on Outpost instances",
             )),
+            Method::PilotPairingList => {
+                Ok(self
+                    .pilot_pairing
+                    .list_summary(self.config.hub_id, &self.config.origin, now))
+            }
             _ => Err(ErrorBody::new(
                 ErrorCode::NotSupported,
                 "method is handled asynchronously or unsupported",
@@ -1349,6 +1362,88 @@ impl App {
                     "Backup excludes TLS private keys, tokens, and federation secrets. Restore remains a controlled CLI workflow.".into(),
                 ],
             }),
+            Action::PilotPairingIssue => {
+                let p: PilotPairingIssuePayload = parse_params(payload)?;
+                let sub_id = parse_uuid(&p.subscription_id)?;
+                let (_, _, label, scope) = self
+                    .subscription_pilot_scope(sub_id)
+                    .map_err(validation_err)?;
+                let ttl = p.ttl_secs.unwrap_or(600);
+                if !(60..=600).contains(&ttl) {
+                    return Err(ErrorBody::new(
+                        ErrorCode::ValidationFailed,
+                        "ttl_secs must be between 60 and 600",
+                    ));
+                }
+                Ok(PlanImpact {
+                    summary: format!(
+                        "Issue one-time Pilot Native Pairing v1 invitation for '{label}' ({} endpoints)",
+                        scope.len()
+                    ),
+                    affected_objects: vec![format!("subscription:{sub_id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({
+                        "subscription_id": sub_id,
+                        "scope_count": scope.len(),
+                        "ttl_secs": ttl,
+                    }),
+                    warnings: vec![
+                        "A one-time signed pairing link (<origin>/pair#...) will be delivered once after commit; explicit 6-digit visual code approval is still required before the Pilot device is authorized.".into(),
+                    ],
+                })
+            }
+            Action::PilotPairingApprove => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: PilotApprovePayload = parse_params(payload)?;
+                ftlnav_spec::native_pairing::validate_comparison_code(&p.comparison_code)
+                    .map_err(|_| ErrorBody::new(ErrorCode::ValidationFailed, "comparison_code must be 6 ASCII digits"))?;
+                Ok(PlanImpact {
+                    summary: format!("Approve pending Pilot pairing invitation {id}"),
+                    affected_objects: vec![format!("pilot_invitation:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"invitation_id": id, "approve": true}),
+                    warnings: vec![
+                        "Verify the 6-digit comparison code and device fingerprint match what is displayed on your Pilot client before confirming.".into(),
+                    ],
+                })
+            }
+            Action::PilotPairingCancel => {
+                let id = require_resource_uuid(resource_id)?;
+                Ok(PlanImpact {
+                    summary: format!("Cancel Pilot pairing invitation {id}"),
+                    affected_objects: vec![format!("pilot_invitation:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"invitation_id": id, "cancel": true}),
+                    warnings: vec![],
+                })
+            }
+            Action::PilotDeviceReapprove => {
+                let id = require_resource_uuid(resource_id)?;
+                Ok(PlanImpact {
+                    summary: format!("Grant a fresh 24-hour approval window for Pilot device {id}"),
+                    affected_objects: vec![format!("pilot_device:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({"device_id": id, "reapprove_window_secs": 86400}),
+                    warnings: vec![],
+                })
+            }
+            Action::PilotDeviceRevoke => {
+                let id = require_resource_uuid(resource_id)?;
+                Ok(PlanImpact {
+                    summary: format!("Permanently revoke paired Pilot device {id}"),
+                    affected_objects: vec![format!("pilot_device:{id}")],
+                    affects_connections: true,
+                    requires_restart: false,
+                    diff: json!({"device_id": id, "revoked": true}),
+                    warnings: vec![
+                        "Revocation immediately blocks all new Pilot sessions and config fetches for this device.".into(),
+                    ],
+                })
+            }
             _ => Err(ErrorBody::new(
                 ErrorCode::NotSupported,
                 "action is not supported on Hub",
@@ -1810,6 +1905,123 @@ impl App {
                     None,
                 ))
             }
+            Action::PilotPairingIssue => {
+                let p: PilotPairingIssuePayload = parse_params(payload)?;
+                let sub_id = parse_uuid(&p.subscription_id)?;
+                let (account_id, logical_device_id, default_label, scope) =
+                    self.subscription_pilot_scope(sub_id).map_err(domain_err)?;
+                let label = p
+                    .device_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(default_label);
+                let now = federation::now();
+                let issued = self
+                    .pilot_pairing
+                    .issue_invitation(
+                        self.config.hub_id,
+                        &self.config.origin,
+                        account_id,
+                        logical_device_id,
+                        sub_id,
+                        label,
+                        scope,
+                        p.ttl_secs,
+                        now,
+                    )
+                    .map_err(domain_err)?;
+                let expires_utc = v1::utc(issued.record.expires_at);
+                let summary = json!({
+                    "invitation_id": issued.record.invitation_id,
+                    "subscription_id": sub_id,
+                    "scope_count": issued.record.scope.len(),
+                    "expires_at": expires_utc,
+                    "hub_key_fingerprint": issued.hub_key_fingerprint,
+                    "invitation_delivery_ready": true,
+                });
+                let delivery = (
+                    "pilot_pairing_invitation".into(),
+                    json!({
+                        "invitation_id": issued.record.invitation_id,
+                        "subscription_id": sub_id,
+                        "carrier": issued.carrier,
+                        "hub_id": self.config.hub_id,
+                        "hub_origin": self.config.origin,
+                        "hub_verify_key": issued.hub_verify_key,
+                        "hub_key_fingerprint": issued.hub_key_fingerprint,
+                        "expires_at": expires_utc,
+                    }),
+                    "One-time Native Pairing v1 invitation carrier. Transfer confidentially to Pilot and verify the 6-digit comparison code before approving."
+                        .into(),
+                );
+                Ok((summary, Some(delivery), None))
+            }
+            Action::PilotPairingApprove => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: PilotApprovePayload = parse_params(payload)?;
+                let record = self
+                    .pilot_pairing
+                    .approve_invitation(id, &p.comparison_code, federation::now())
+                    .map_err(domain_err)?;
+                Ok((
+                    json!({
+                        "invitation_id": record.invitation_id,
+                        "status": record.status,
+                        "approved_at": record.approved_at.and_then(v1::utc),
+                    }),
+                    None,
+                    None,
+                ))
+            }
+            Action::PilotPairingCancel => {
+                let id = require_resource_uuid(resource_id)?;
+                let record = self
+                    .pilot_pairing
+                    .cancel_invitation(id)
+                    .map_err(domain_err)?;
+                Ok((
+                    json!({
+                        "invitation_id": record.invitation_id,
+                        "status": record.status,
+                    }),
+                    None,
+                    None,
+                ))
+            }
+            Action::PilotDeviceReapprove => {
+                let id = require_resource_uuid(resource_id)?;
+                let dev = self
+                    .pilot_pairing
+                    .reapprove_device(id, federation::now())
+                    .map_err(domain_err)?;
+                Ok((
+                    json!({
+                        "device_id": dev.device_id,
+                        "approved_at": v1::utc(dev.approved_at),
+                        "reapprove_at": v1::utc(dev.reapprove_at),
+                    }),
+                    None,
+                    None,
+                ))
+            }
+            Action::PilotDeviceRevoke => {
+                let id = require_resource_uuid(resource_id)?;
+                let dev = self
+                    .pilot_pairing
+                    .revoke_device(id, federation::now())
+                    .map_err(domain_err)?;
+                Ok((
+                    json!({
+                        "device_id": dev.device_id,
+                        "revoked": dev.revoked,
+                        "revoked_at": dev.revoked_at.and_then(v1::utc),
+                    }),
+                    None,
+                    None,
+                ))
+            }
             _ => Err(ErrorBody::new(
                 ErrorCode::NotSupported,
                 "action is handled asynchronously or unsupported on Hub",
@@ -1936,6 +2148,22 @@ pub(crate) fn domain_err(err: anyhow::Error) -> ErrorBody {
         ErrorCode::ValidationFailed
     };
     ErrorBody::new(code, text)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PilotPairingIssuePayload {
+    subscription_id: String,
+    #[serde(default)]
+    device_label: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PilotApprovePayload {
+    comparison_code: String,
 }
 
 #[derive(Deserialize)]
