@@ -184,6 +184,7 @@ pub struct App {
     database: Database,
     data: Data,
     vault: Vault,
+    pub(crate) pilot_pairing: crate::native_pairing::PilotPairingStore,
 }
 
 impl App {
@@ -194,6 +195,7 @@ impl App {
             "Hub database watermark mismatch; restore current state before serving"
         );
         let mut vault = Vault::open(root, config.hub_id);
+        let pilot_pairing = crate::native_pairing::PilotPairingStore::open(root)?;
         if vault.is_ready() {
             let now = federation::now();
             let _ = vault.sweep_stale(|sub_id, url_gen, digest| {
@@ -211,6 +213,7 @@ impl App {
             database,
             data,
             vault,
+            pilot_pairing,
         })
     }
 
@@ -772,13 +775,159 @@ impl App {
     pub fn rule_authorized(&self, secret: &str, name: &str) -> Result<RuleSet> {
         let now = federation::now();
         let rule = RuleSet::parse(name).ok_or_else(not_found)?;
-        let sub = self.data.accounts.find(secret, now).ok_or_else(not_found)?;
+        let sub = self
+            .data
+            .accounts
+            .find(secret, now)
+            .or_else(|| {
+                let sub_id = self
+                    .pilot_pairing
+                    .find_subscription_by_rule_token(secret, now)?;
+                let candidate = self.data.accounts.subscriptions.get(&sub_id)?;
+                if candidate.is_active(now) && self.data.accounts.device_enabled(candidate.device) {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(not_found)?;
         if !sub.allowed_providers().contains(&rule)
             || sub.nodes(&self.data.federation, now).is_empty()
         {
             return Err(not_found().into());
         }
         Ok(rule)
+    }
+
+    pub(crate) fn subscription_pilot_scope(
+        &self,
+        sub_id: Uuid,
+    ) -> Result<(
+        Uuid,
+        Uuid,
+        String,
+        Vec<ftlnav_spec::native_pairing::ScopeEntry>,
+    )> {
+        let sub = self
+            .data
+            .accounts
+            .subscriptions
+            .get(&sub_id)
+            .context("unknown subscription")?;
+        ensure!(
+            sub.phase == Phase::Active && self.data.accounts.device_enabled(sub.device),
+            "subscription or logical device must be active and enabled for Pilot pairing"
+        );
+        let device = self
+            .data
+            .accounts
+            .devices
+            .get(&sub.device)
+            .context("unknown logical device")?;
+        let user = self
+            .data
+            .accounts
+            .users
+            .get(&device.user)
+            .context("unknown user")?;
+        let mut entries = Vec::new();
+        for b in &sub.bindings {
+            if !b.retired {
+                entries.push(ftlnav_spec::native_pairing::ScopeEntry {
+                    pair_id: b.scope.pair,
+                    grant_id: b.grant_id(),
+                    endpoint_id: b.scope.endpoint,
+                });
+            }
+        }
+        if entries.is_empty() {
+            for s in &sub.scope {
+                if let Some((_, grant, _)) = self
+                    .data
+                    .federation
+                    .catalog()
+                    .into_iter()
+                    .find(|(pair_id, _, ep)| *pair_id == s.pair && ep.endpoint_id == s.endpoint)
+                {
+                    entries.push(ftlnav_spec::native_pairing::ScopeEntry {
+                        pair_id: s.pair,
+                        grant_id: grant.grant_id,
+                        endpoint_id: s.endpoint,
+                    });
+                }
+            }
+        }
+        ensure!(
+            !entries.is_empty(),
+            "subscription must authorize at least one endpoint for Pilot pairing"
+        );
+        let label = format!("{} / {}", user.name, device.name);
+        Ok((user.id, device.id, label, entries))
+    }
+
+    pub(crate) fn subscription_active_deadline(&self, sub_id: Uuid, now: i64) -> Option<i64> {
+        let sub = self.data.accounts.subscriptions.get(&sub_id)?;
+        if !sub.is_active(now) || !self.data.accounts.device_enabled(sub.device) {
+            return None;
+        }
+        Some(sub.expires_at)
+    }
+
+    pub(crate) fn render_subscription_for_pilot(
+        &self,
+        sub_id: Uuid,
+        rule_token: &str,
+        now: i64,
+    ) -> Result<crate::native_pairing::RenderedPilotConfig> {
+        let sub = self
+            .data
+            .accounts
+            .subscriptions
+            .get(&sub_id)
+            .context("unknown subscription")?;
+        ensure!(
+            sub.is_active(now) && self.data.accounts.device_enabled(sub.device),
+            "subscription is not active"
+        );
+        let nodes = sub.nodes(&self.data.federation, now);
+        ensure!(
+            !nodes.is_empty() && rules::current(self.database.root())?.is_some(),
+            "endpoints or rule catalog not ready"
+        );
+        let origin = Url::parse(&self.config.origin)?;
+        let probe = self
+            .config
+            .fallback_probe
+            .as_deref()
+            .map(Url::parse)
+            .transpose()?;
+        let token = Secret(rule_token.to_owned());
+        let preset = sub
+            .group_naming_preset
+            .unwrap_or(self.config.default_group_naming_preset);
+        let yaml = policy::render(Profile {
+            hub_id: self.config.hub_id,
+            subscription_id: sub.id,
+            origin: &origin,
+            token: &token,
+            policy: sub.policy,
+            routing_mode: sub.routing_mode,
+            group_naming_preset: preset,
+            overrides: &sub.overrides,
+            groups: &sub.groups,
+            nodes: &nodes,
+            fallback_probe: probe.as_ref(),
+        })?;
+        Ok(crate::native_pairing::RenderedPilotConfig {
+            yaml,
+            routing_mode: sub.routing_mode.as_str().to_string(),
+            group_naming_preset: preset.as_str().to_string(),
+            subscription_expires_at: sub.expires_at,
+        })
+    }
+
+    pub(crate) fn hub_identity(&self) -> (Uuid, &str) {
+        (self.config.hub_id, &self.config.origin)
     }
 
     pub fn routing(&self, id: Option<Uuid>) -> Result<(policy::PolicyName, Vec<policy::Override>)> {

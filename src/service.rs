@@ -187,6 +187,26 @@ fn routes(shared: Arc<Shared>) -> Router {
         .route(TELEMETRY_PATH, post(telemetry_ingest))
         .route(SUBSCRIPTION_PATH, get(subscription))
         .route(RULE_SET_PATH, get(rule))
+        .route(
+            ftlnav_spec::native_pairing::PAIR_BEGIN_PATH,
+            post(native_pair_begin),
+        )
+        .route(
+            ftlnav_spec::native_pairing::PAIR_FINISH_PATH,
+            post(native_pair_finish),
+        )
+        .route(
+            ftlnav_spec::native_pairing::SESSION_PATH,
+            post(native_session),
+        )
+        .route(
+            ftlnav_spec::native_pairing::CONFIG_PATH,
+            post(native_config),
+        )
+        .route(
+            ftlnav_spec::native_pairing::REPORT_PATH,
+            post(native_report),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -371,6 +391,193 @@ async fn telemetry_ingest(
         last_seq: batch.seq,
     })
     .into_response())
+}
+
+async fn native_pair_begin(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::BeginFrame>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut app = shared.app.lock().await;
+    let (hub_id, origin) = {
+        let (id, o) = app.hub_identity();
+        (id, o.to_owned())
+    };
+    match app
+        .pilot_pairing
+        .handle_begin(hub_id, &origin, frame, crate::federation::now())
+    {
+        Ok(challenge) => Json(challenge).into_response(),
+        Err((status, err)) => (status, Json(err)).into_response(),
+    }
+}
+
+async fn native_pair_finish(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::FinishFrame>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut app = shared.app.lock().await;
+    let (hub_id, origin) = {
+        let (id, o) = app.hub_identity();
+        (id, o.to_owned())
+    };
+    match app
+        .pilot_pairing
+        .handle_finish(hub_id, &origin, frame, crate::federation::now())
+    {
+        Ok(paired) => Json(paired).into_response(),
+        Err((status, err)) => (status, Json(err)).into_response(),
+    }
+}
+
+async fn native_session(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::SessionRequestFrame>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut app = shared.app.lock().await;
+    let now = crate::federation::now();
+    let (hub_id, origin) = {
+        let (id, o) = app.hub_identity();
+        (id, o.to_owned())
+    };
+    // Look up subscription deadline before mutating pilot_pairing.
+    let sub_id_opt = app
+        .pilot_pairing
+        .list_summary(hub_id, &origin, now)
+        .get("devices")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|d| {
+                d.get("device_id").and_then(Value::as_str)
+                    == Some(frame.device.device_id.to_string().as_str())
+            })
+        })
+        .and_then(|d| d.get("subscription_id").and_then(Value::as_str))
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let deadline = sub_id_opt.and_then(|sid| app.subscription_active_deadline(sid, now));
+    match app
+        .pilot_pairing
+        .handle_session(hub_id, &origin, frame, now, |_| deadline)
+    {
+        Ok(session) => Json(session).into_response(),
+        Err((status, err)) => (status, Json(err)).into_response(),
+    }
+}
+
+async fn native_config(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::ReadConfigFrame>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut app = shared.app.lock().await;
+    let now = crate::federation::now();
+    let (hub_id, origin) = {
+        let (id, o) = app.hub_identity();
+        (id, o.to_owned())
+    };
+    // Pre-render the subscription config if device exists so we avoid simultaneous &mut / & borrows.
+    let dev_meta = app
+        .pilot_pairing
+        .list_summary(hub_id, &origin, now)
+        .get("devices")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|d| {
+                d.get("device_id").and_then(Value::as_str)
+                    == Some(frame.device.device_id.to_string().as_str())
+            })
+        })
+        .and_then(|d| d.get("subscription_id").and_then(Value::as_str))
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let pre_rendered = dev_meta.and_then(|sub_id| {
+        app.pilot_pairing
+            .rule_token_for_device(frame.device.device_id)
+            .map(|tok| app.render_subscription_for_pilot(sub_id, tok, now))
+    });
+    match app
+        .pilot_pairing
+        .handle_config(hub_id, &origin, frame, now, |_, _| {
+            pre_rendered.unwrap_or_else(|| Err(anyhow::anyhow!("subscription unavailable")))
+        }) {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err((status, err)) => (status, Json(err)).into_response(),
+    }
+}
+
+async fn native_report(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::ReportFrame>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut app = shared.app.lock().await;
+    let (hub_id, origin) = {
+        let (id, o) = app.hub_identity();
+        (id, o.to_owned())
+    };
+    match app
+        .pilot_pairing
+        .handle_report(hub_id, &origin, frame, crate::federation::now())
+    {
+        Ok(ack) => Json(ack).into_response(),
+        Err((status, err)) => (status, Json(err)).into_response(),
+    }
 }
 
 async fn subscription(

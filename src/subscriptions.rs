@@ -107,6 +107,12 @@ pub struct Binding {
     grant: Uuid,
 }
 
+impl Binding {
+    pub fn grant_id(&self) -> Uuid {
+        self.grant
+    }
+}
+
 fn default_url_generation() -> u64 {
     1
 }
