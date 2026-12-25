@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-hub"
-version = "0.1.0-rc.17"
+version = "0.1.0-rc.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -556,7 +556,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=71627d460672787e0ee4d611fbb9589e5b0926c2#71627d460672787e0ee4d611fbb9589e5b0926c2"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=79d9d486503b2c9c5f747591f238a64e0064bfa1#79d9d486503b2c9c5f747591f238a64e0064bfa1"
 dependencies = [
  "anyhow",
  "axum",
@@ -586,9 +586,14 @@ dependencies = [
 [[package]]
 name = "ftlnav-spec"
 version = "1.0.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=71627d460672787e0ee4d611fbb9589e5b0926c2#71627d460672787e0ee4d611fbb9589e5b0926c2"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=79d9d486503b2c9c5f747591f238a64e0064bfa1#79d9d486503b2c9c5f747591f238a64e0064bfa1"
 dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "ring",
  "serde",
+ "serde_json",
+ "sha2",
  "uuid",
 ]
 
