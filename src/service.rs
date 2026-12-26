@@ -207,6 +207,7 @@ fn routes(shared: Arc<Shared>) -> Router {
             ftlnav_spec::native_pairing::REPORT_PATH,
             post(native_report),
         )
+        .route("/native/v1/service-probes", post(native_service_probes))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -574,6 +575,33 @@ async fn native_report(
     match app
         .pilot_pairing
         .handle_report(hub_id, &origin, frame, crate::federation::now())
+    {
+        Ok(ack) => Json(ack).into_response(),
+        Err((status, err)) => (status, Json(err)).into_response(),
+    }
+}
+
+async fn native_service_probes(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::ServiceProbesSyncRequest>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut app = shared.app.lock().await;
+    let (hub_id, _) = app.hub_identity();
+    match app
+        .pilot_pairing
+        .handle_service_probes_sync(hub_id, frame, crate::federation::now())
     {
         Ok(ack) => Json(ack).into_response(),
         Err((status, err)) => (status, Json(err)).into_response(),

@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-hub"
-version = "0.1.0-rc.18"
+version = "0.1.0-rc.19"
 dependencies = [
  "anyhow",
  "axum",
@@ -556,7 +556,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=79d9d486503b2c9c5f747591f238a64e0064bfa1#79d9d486503b2c9c5f747591f238a64e0064bfa1"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877#720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877"
 dependencies = [
  "anyhow",
  "axum",
@@ -586,7 +586,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-spec"
 version = "1.0.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=79d9d486503b2c9c5f747591f238a64e0064bfa1#79d9d486503b2c9c5f747591f238a64e0064bfa1"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877#720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1904,7 +1904,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

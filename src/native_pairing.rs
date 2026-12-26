@@ -19,11 +19,12 @@ use ftlnav_spec::native_pairing::{
     HubRef, InvitationFrame, MAX_CHALLENGE_TTL_SECS, MAX_INVITATION_TTL_SECS, MAX_PROOF_TTL_SECS,
     MAX_REAPPROVE_WINDOW_SECS, MAX_SESSION_TTL_SECS, NATIVE_PAIRING_VERSION,
     NativePairingErrorCode, PairedFrame, ReadConfigFrame, ReportFrame, ReportOutcome,
-    RevisionFrame, ScopeEntry, SessionFrame, SessionRequestFrame, canonicalize_scope,
-    derive_comparison_code, encode_invitation_carrier, generate_ed25519_pkcs8, key_fingerprint,
-    keypair_from_pkcs8, random_hex32, scope_sha256, sha256_hex, sign_frame,
-    validate_canonical_origin, validate_comparison_code, validate_device_ref, validate_hex32,
-    validate_invitation_frame, validate_timestamp, validate_uuid_v4, verify_frame,
+    RevisionFrame, ScopeEntry, ServiceProbeEntry, ServiceProbesSyncRequest, SessionFrame,
+    SessionRequestFrame, canonicalize_scope, default_service_probes, derive_comparison_code,
+    encode_invitation_carrier, generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8,
+    random_hex32, scope_sha256, sha256_hex, sign_frame, validate_canonical_origin,
+    validate_comparison_code, validate_device_ref, validate_hex32, validate_invitation_frame,
+    validate_service_probes, validate_timestamp, validate_uuid_v4, verify_frame,
 };
 use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
@@ -127,6 +128,8 @@ pub struct PilotPairingState {
     pub devices: BTreeMap<Uuid, PairedPilotDevice>,
     pub sessions: BTreeMap<Uuid, ActivePilotSession>,
     pub seen_nonces: BTreeMap<String, i64>,
+    pub service_probes: Vec<ServiceProbeEntry>,
+    pub service_probes_revision: u64,
 }
 
 pub struct IssuedInvitation {
@@ -243,7 +246,55 @@ impl PilotPairingStore {
             "hub_verify_key": self.pub_key_hex,
             "invitations": invs,
             "devices": devs,
+            "service_probes_revision": self.state.service_probes_revision,
+            "service_probes_count": self.effective_service_probes().len(),
         })
+    }
+
+    pub fn effective_service_probes(&self) -> Vec<ServiceProbeEntry> {
+        if self.state.service_probes.is_empty() {
+            default_service_probes()
+        } else {
+            self.state.service_probes.clone()
+        }
+    }
+
+    pub fn service_probes_snapshot(&self) -> Value {
+        json!({
+            "service_probes": self.effective_service_probes(),
+            "service_probes_revision": self.state.service_probes_revision,
+            "is_default": self.state.service_probes.is_empty(),
+        })
+    }
+
+    pub fn set_service_probes(
+        &mut self,
+        entries: Vec<ServiceProbeEntry>,
+    ) -> Result<(Vec<ServiceProbeEntry>, u64)> {
+        validate_service_probes(&entries)
+            .map_err(|_| anyhow::anyhow!("invalid service probe catalog entries"))?;
+        let normalized: Vec<ServiceProbeEntry> = entries
+            .into_iter()
+            .map(|e| ServiceProbeEntry {
+                id: e.id.trim().to_string(),
+                name: e.name.trim().to_string(),
+                url: e.url.trim().to_string(),
+                icon_key: e
+                    .icon_key
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                pinned: e.pinned,
+                enabled: e.enabled,
+            })
+            .collect();
+        self.state.service_probes = normalized;
+        self.state.service_probes_revision =
+            self.state.service_probes_revision.saturating_add(1).max(1);
+        self.persist()?;
+        Ok((
+            self.effective_service_probes(),
+            self.state.service_probes_revision,
+        ))
     }
 
     fn persist(&self) -> Result<()> {
@@ -1095,7 +1146,97 @@ impl PilotPairingStore {
             routing_mode: Some(rendered.routing_mode),
             group_naming_preset: Some(rendered.group_naming_preset),
             subscription_id: Some(dev.subscription_id),
+            service_probes: self.effective_service_probes(),
+            service_probes_revision: self.state.service_probes_revision,
         })
+    }
+
+    pub fn handle_service_probes_sync(
+        &mut self,
+        hub_id: Uuid,
+        frame: ServiceProbesSyncRequest,
+        now: i64,
+    ) -> WireResult<Value> {
+        if frame.version != NATIVE_PAIRING_VERSION {
+            return Err(wire_err(
+                StatusCode::BAD_REQUEST,
+                NativePairingErrorCode::UnsupportedVersion,
+            ));
+        }
+        if frame.frame_type != "service_probes_sync" {
+            return Err(wire_err(
+                StatusCode::BAD_REQUEST,
+                NativePairingErrorCode::InvalidRequest,
+            ));
+        }
+        if frame.hub_id != hub_id {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::UntrustedHub,
+            ));
+        }
+        validate_uuid_v4(frame.device_id)
+            .and_then(|_| validate_uuid_v4(frame.session_id))
+            .and_then(|_| validate_hex32(&frame.nonce))
+            .and_then(|_| validate_timestamp(frame.issued_at))
+            .and_then(|_| validate_service_probes(&frame.service_probes))
+            .map_err(|c| wire_err(StatusCode::BAD_REQUEST, c))?;
+        if (now - frame.issued_at).abs() > MAX_PROOF_TTL_SECS {
+            return Err(wire_err(StatusCode::GONE, NativePairingErrorCode::Expired));
+        }
+        let dev = self
+            .state
+            .devices
+            .get(&frame.device_id)
+            .cloned()
+            .ok_or_else(|| wire_err(StatusCode::FORBIDDEN, NativePairingErrorCode::Forbidden))?;
+        verify_frame(&frame, &frame.signature, &dev.device_key)
+            .map_err(|c| wire_err(StatusCode::UNAUTHORIZED, c))?;
+        self.record_nonce_or_reject(
+            dev.device_id,
+            &frame.nonce,
+            frame.issued_at + MAX_PROOF_TTL_SECS,
+            now,
+        )?;
+        self.persist().map_err(|_| {
+            wire_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                NativePairingErrorCode::Unavailable,
+            )
+        })?;
+        if dev.revoked {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::Revoked,
+            ));
+        }
+        if now >= dev.reapprove_at {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::ApprovalRequired,
+            ));
+        }
+        let session = self
+            .state
+            .sessions
+            .get(&frame.session_id)
+            .cloned()
+            .ok_or_else(|| wire_err(StatusCode::UNAUTHORIZED, NativePairingErrorCode::Expired))?;
+        if session.device_id != dev.device_id || now >= session.expires_at {
+            return Err(wire_err(StatusCode::GONE, NativePairingErrorCode::Expired));
+        }
+        let (probes, rev) = self.set_service_probes(frame.service_probes).map_err(|_| {
+            wire_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                NativePairingErrorCode::Unavailable,
+            )
+        })?;
+        Ok(json!({
+            "version": NATIVE_PAIRING_VERSION,
+            "type": "service_probes_ack",
+            "service_probes": probes,
+            "service_probes_revision": rev,
+        }))
     }
 
     pub fn handle_report(
@@ -1375,6 +1516,44 @@ mod tests {
         reloaded
             .handle_report(hub_id, origin, rep, now + 32)
             .unwrap();
+
+        // 8.5. Service probe catalog defaults to 13 FlClash-parity services & supports signed device sync
+        assert_eq!(cfg2.service_probes.len(), 13);
+        assert_eq!(cfg2.service_probes_revision, 0);
+        let mut custom_probes = default_service_probes();
+        custom_probes.push(ServiceProbeEntry {
+            id: "openai-api".into(),
+            name: "OpenAI API".into(),
+            url: "https://api.openai.com/v1/models".into(),
+            icon_key: Some("chatgpt".into()),
+            pinned: true,
+            enabled: true,
+        });
+        let mut sync_req = ServiceProbesSyncRequest {
+            version: NATIVE_PAIRING_VERSION,
+            frame_type: "service_probes_sync".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 33,
+            nonce: random_hex32().unwrap(),
+            service_probes: custom_probes,
+            signature: String::new(),
+        };
+        sync_req.signature = sign_frame(&sync_req, &dev_kp).unwrap();
+        let sync_ack = reloaded
+            .handle_service_probes_sync(hub_id, sync_req.clone(), now + 34)
+            .unwrap();
+        assert_eq!(sync_ack["service_probes_revision"], 1);
+        assert_eq!(sync_ack["service_probes"].as_array().unwrap().len(), 14);
+        // Replay rejected
+        let sync_replay = reloaded
+            .handle_service_probes_sync(hub_id, sync_req, now + 35)
+            .unwrap_err();
+        assert_eq!(sync_replay.1.code, NativePairingErrorCode::Replay);
+        // Persisted across reload
+        let reloaded_probes = PilotPairingStore::open(&root).unwrap();
+        assert_eq!(reloaded_probes.effective_service_probes().len(), 14);
 
         // 9. 24h non-sliding reapprove ceiling
         let later = now + 15 + MAX_REAPPROVE_WINDOW_SECS + 10;
