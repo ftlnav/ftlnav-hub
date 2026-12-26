@@ -104,6 +104,7 @@ impl App {
                 Method::TelemetrySeries,
                 Method::TelemetryEvents,
                 Method::PilotPairingList,
+                Method::ServiceProbesGet,
             ],
             write_actions: Action::hub_supported().to_vec(),
             controlled_cli_only: vec![
@@ -628,6 +629,7 @@ impl App {
                     .pilot_pairing
                     .list_summary(self.config.hub_id, &self.config.origin, now))
             }
+            Method::ServiceProbesGet => Ok(self.pilot_pairing.service_probes_snapshot()),
             _ => Err(ErrorBody::new(
                 ErrorCode::NotSupported,
                 "method is handled asynchronously or unsupported",
@@ -1444,6 +1446,35 @@ impl App {
                     ],
                 })
             }
+            Action::ServiceProbesSet => {
+                let p: ServiceProbesSetPayload = parse_params(payload)?;
+                ftlnav_spec::native_pairing::validate_service_probes(&p.service_probes).map_err(
+                    |_| {
+                        ErrorBody::new(
+                            ErrorCode::ValidationFailed,
+                            "invalid service_probes entries (must be <= 64 unique entries with valid https:// URLs)",
+                        )
+                    },
+                )?;
+                let count = if p.service_probes.is_empty() {
+                    ftlnav_spec::native_pairing::default_service_probes().len()
+                } else {
+                    p.service_probes.len()
+                };
+                Ok(PlanImpact {
+                    summary: format!(
+                        "Update Hub-synced Service Probe catalog ({count} services) for Console & paired Pilot devices"
+                    ),
+                    affected_objects: vec!["hub:service_probes".into()],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({
+                        "count": count,
+                        "reset_to_default": p.service_probes.is_empty(),
+                    }),
+                    warnings: vec![],
+                })
+            }
             _ => Err(ErrorBody::new(
                 ErrorCode::NotSupported,
                 "action is not supported on Hub",
@@ -2022,6 +2053,21 @@ impl App {
                     None,
                 ))
             }
+            Action::ServiceProbesSet => {
+                let p: ServiceProbesSetPayload = parse_params(payload)?;
+                let (probes, revision) = self
+                    .pilot_pairing
+                    .set_service_probes(p.service_probes)
+                    .map_err(domain_err)?;
+                Ok((
+                    json!({
+                        "service_probes": probes,
+                        "service_probes_revision": revision,
+                    }),
+                    None,
+                    None,
+                ))
+            }
             _ => Err(ErrorBody::new(
                 ErrorCode::NotSupported,
                 "action is handled asynchronously or unsupported on Hub",
@@ -2164,6 +2210,12 @@ struct PilotPairingIssuePayload {
 #[serde(deny_unknown_fields)]
 struct PilotApprovePayload {
     comparison_code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceProbesSetPayload {
+    service_probes: Vec<ftlnav_spec::native_pairing::ServiceProbeEntry>,
 }
 
 #[derive(Deserialize)]
