@@ -207,7 +207,18 @@ fn routes(shared: Arc<Shared>) -> Router {
             ftlnav_spec::native_pairing::REPORT_PATH,
             post(native_report),
         )
-        .route("/native/v1/service-probes", post(native_service_probes))
+        .route(
+            ftlnav_spec::native_pairing::SERVICE_PROBES_PATH,
+            post(native_service_probes),
+        )
+        .route(
+            ftlnav_spec::native_pairing::FLEET_SNAPSHOT_PATH,
+            post(native_fleet_snapshot),
+        )
+        .route(
+            ftlnav_spec::native_pairing::FLEET_EXPLAIN_PATH,
+            post(native_fleet_explain),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -605,6 +616,284 @@ async fn native_service_probes(
     {
         Ok(ack) => Json(ack).into_response(),
         Err((status, err)) => (status, Json(err)).into_response(),
+    }
+}
+
+async fn native_fleet_snapshot(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::FleetObserveSnapshotRequest>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let now_ts = crate::federation::now();
+    let (dev, status_val, diag_val, endpoints_val, outpost_meta, attribution) = {
+        let mut app = shared.app.lock().await;
+        let (hub_id, _) = app.hub_identity();
+        let dev = match app
+            .pilot_pairing
+            .authorize_fleet_observe_snapshot(hub_id, &frame, now_ts)
+        {
+            Ok(d) => d,
+            Err((status, err)) => return (status, Json(err)).into_response(),
+        };
+        let status_val = app
+            .v2_read_sync(v2::Method::Status, &serde_json::json!({}))
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let diag_val = app
+            .v2_read_sync(v2::Method::DiagnosticsSummary, &serde_json::json!({}))
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let endpoints_val = app
+            .v2_read_sync(v2::Method::EndpointsList, &serde_json::json!({"limit": 200}))
+            .unwrap_or_else(|_| serde_json::json!({"items": []}));
+        let (attribution, _known_devices, outpost_meta) = app.telemetry_topology_context();
+        (dev, status_val, diag_val, endpoints_val, outpost_meta, attribution)
+    };
+
+    let raw_snap = shared
+        .telemetry
+        .lock()
+        .await
+        .snapshot(now_ts, None)
+        .unwrap_or_else(|_| serde_json::json!({}));
+    let peer_geo_snapshot = shared.peer_geo_presence.lock().await.clone();
+
+    let pair_to_outpost: std::collections::BTreeMap<String, String> = outpost_meta
+        .iter()
+        .map(|(out_id, (pair_id, _, _, _))| (pair_id.clone(), out_id.clone()))
+        .collect();
+    let mut outpost_stats: std::collections::BTreeMap<String, (f64, f64, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut total_up_bps = 0.0f64;
+    let mut total_down_bps = 0.0f64;
+    let mut total_up_24h = 0u64;
+    let mut total_down_24h = 0u64;
+
+    if let Some(items) = raw_snap.get("by_authorization").and_then(|v| v.as_array()) {
+        for item in items {
+            let authz_id = item
+                .get("authorization_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let u_bps = item.get("upload_bps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let d_bps = item.get("download_bps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let u_24 = item.get("upload_bytes_24h").and_then(|v| v.as_u64()).unwrap_or(0);
+            let d_24 = item.get("download_bytes_24h").and_then(|v| v.as_u64()).unwrap_or(0);
+            total_up_bps += u_bps;
+            total_down_bps += d_bps;
+            total_up_24h = total_up_24h.saturating_add(u_24);
+            total_down_24h = total_down_24h.saturating_add(d_24);
+            if let Some(attr) = attribution.get(authz_id)
+                && let Some(out_id) = pair_to_outpost.get(&attr.pair_id)
+            {
+                let e = outpost_stats.entry(out_id.clone()).or_insert((0.0, 0.0, 0, 0));
+                e.0 += u_bps;
+                e.1 += d_bps;
+                e.2 = e.2.saturating_add(u_24);
+                e.3 = e.3.saturating_add(d_24);
+            }
+        }
+    }
+
+    let endpoints_arr = endpoints_val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut outposts = Vec::with_capacity(outpost_meta.len());
+    for (out_id, (pair_id, friendly_name, status_str, adv)) in &outpost_meta {
+        let pushed_geo = peer_geo_snapshot
+            .get(out_id)
+            .and_then(|v| v.get("outpost_geo"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let resolved_geo = if pushed_geo.is_some() {
+            pushed_geo
+        } else if let Some((host, port)) = adv {
+            shared
+                .geoip
+                .resolve_host_info(host, *port)
+                .await
+                .and_then(|g| serde_json::to_value(g).ok())
+        } else {
+            None
+        };
+        let (u_bps, d_bps, u_24, d_24) = outpost_stats
+            .get(out_id)
+            .copied()
+            .unwrap_or((0.0, 0.0, 0, 0));
+        let ep_count = endpoints_arr
+            .iter()
+            .filter(|e| e.get("pair_id").and_then(|v| v.as_str()) == Some(pair_id.as_str()))
+            .count();
+        let healthy_ep_count = endpoints_arr
+            .iter()
+            .filter(|e| {
+                e.get("pair_id").and_then(|v| v.as_str()) == Some(pair_id.as_str())
+                    && e.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && e.get("health").and_then(|v| v.as_str()) == Some("healthy")
+            })
+            .count();
+        outposts.push(serde_json::json!({
+            "outpost_id": out_id,
+            "pair_id": pair_id,
+            "name": friendly_name,
+            "status": status_str,
+            "advertise_host": adv.as_ref().map(|(h, _)| h.as_str()),
+            "endpoint_count": ep_count,
+            "healthy_endpoint_count": healthy_ep_count,
+            "upload_bps": u_bps,
+            "download_bps": d_bps,
+            "upload_bytes_24h": u_24,
+            "download_bytes_24h": d_24,
+            "geo": resolved_geo,
+        }));
+    }
+
+    let mut alerts: Vec<serde_json::Value> = Vec::new();
+    if status_val.get("health").and_then(|v| v.as_str()) != Some("ready") {
+        alerts.push(serde_json::json!({
+            "severity": "warning",
+            "code": "hub_degraded",
+            "message": "Hub instance health is degraded (check rules or vault status).",
+        }));
+    }
+    let pending_rev = diag_val
+        .get("pending_revocations")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if pending_rev > 0 {
+        alerts.push(serde_json::json!({
+            "severity": "warning",
+            "code": "pending_revocations",
+            "message": format!("{pending_rev} federation revocation(s) awaiting Outpost convergence."),
+        }));
+    }
+
+    Json(serde_json::json!({
+        "version": ftlnav_spec::native_pairing::NATIVE_PAIRING_VERSION,
+        "type": "fleet_observe_snapshot",
+        "scope": "hub_federated_proxy_only",
+        "read_only": true,
+        "excludes_client_direct": true,
+        "direct_traffic_observable": false,
+        "window": frame.window,
+        "observed_at": ftlnav_ops::local_admin::utc(now_ts),
+        "authorized_device_id": dev.device_id,
+        "fleet_observe_expires_at": dev.fleet_observe_expires_at.and_then(ftlnav_ops::local_admin::utc),
+        "hub": status_val,
+        "diagnostics": {
+            "active_grants": diag_val.get("active_grants").cloned().unwrap_or(serde_json::json!(0)),
+            "pending_revocations": pending_rev,
+            "rules_status": diag_val.get("rules_status").cloned().unwrap_or(serde_json::json!("unknown")),
+            "vault_status": diag_val.get("vault_status").cloned().unwrap_or(serde_json::json!("unknown")),
+        },
+        "telemetry": {
+            "upload_bps": total_up_bps,
+            "download_bps": total_down_bps,
+            "upload_bytes_24h": total_up_24h,
+            "download_bytes_24h": total_down_24h,
+        },
+        "outposts": outposts,
+        "endpoints": endpoints_arr,
+        "alerts": alerts,
+    }))
+    .into_response()
+}
+
+async fn native_fleet_explain(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::FleetRoutingExplainRequest>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let now_ts = crate::federation::now();
+    let (default_policy, overrides, explicit_policy) = {
+        let mut app = shared.app.lock().await;
+        let (hub_id, _) = app.hub_identity();
+        if let Err((status, err)) = app
+            .pilot_pairing
+            .authorize_fleet_routing_explain(hub_id, &frame, now_ts)
+        {
+            return (status, Json(err)).into_response();
+        }
+        let explicit_policy = match frame
+            .policy
+            .as_deref()
+            .map(|raw| raw.parse::<crate::policy::PolicyName>())
+            .transpose()
+        {
+            Ok(p) => p,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                        ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                    )),
+                )
+                    .into_response();
+            }
+        };
+        let (default_policy, overrides) = match app.routing(frame.subscription_id) {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                        ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                    )),
+                )
+                    .into_response();
+            }
+        };
+        (default_policy, overrides, explicit_policy)
+    };
+
+    match rules::query::explain_with_simulation(
+        &shared.root,
+        frame.target.trim(),
+        explicit_policy.unwrap_or(default_policy),
+        &overrides,
+        None,
+    )
+    .await
+    {
+        Ok(trace) => Json(serde_json::json!({
+            "version": ftlnav_spec::native_pairing::NATIVE_PAIRING_VERSION,
+            "type": "fleet_routing_explain",
+            "read_only": true,
+            "target": frame.target.trim(),
+            "observed_at": ftlnav_ops::local_admin::utc(now_ts),
+            "trace": trace,
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+            )),
+        )
+            .into_response(),
     }
 }
 
