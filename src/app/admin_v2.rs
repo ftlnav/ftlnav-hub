@@ -1450,12 +1450,33 @@ impl App {
                 let id = require_resource_uuid(resource_id)?;
                 let p: PilotCapabilitiesPayload = parse_params(payload)?;
                 let ttl = p.ttl_secs.unwrap_or(7 * 86_400);
+                let op_ttl = p.operate_ttl_secs.unwrap_or(86_400);
+                let summary = match p.fleet_operate {
+                    Some(true) => format!(
+                        "Grant audited Level 2 Fleet Operate (fleet.operate, {op_ttl}s TTL) + Level 1 Observe to Pilot device {id}"
+                    ),
+                    Some(false) => format!(
+                        "Revoke Level 2 Fleet Operate from Pilot device {id} (observe={})",
+                        p.fleet_observe
+                    ),
+                    None if p.fleet_observe => format!(
+                        "Grant read-only Fleet Commander (fleet.observe) to Pilot device {id} ({ttl}s TTL)"
+                    ),
+                    None => format!("Revoke Fleet Commander capabilities from Pilot device {id}"),
+                };
+                let mut warnings = Vec::new();
+                if p.fleet_observe {
+                    warnings.push(
+                        "Grants read-only Hub federation telemetry, Outpost health, endpoint catalog, and routing explain access to this specific device (excludes client DIRECT traffic and all secrets).".into(),
+                    );
+                }
+                if p.fleet_operate == Some(true) {
+                    warnings.push(
+                        "HIGH RISK: Grants allowlisted audited write actions (device/subscription/routing updates via two-phase OperationsCommit) for up to 7 days. VPS bootstrap, break-glass recovery, and vault/cert keys remain strictly forbidden.".into(),
+                    );
+                }
                 Ok(PlanImpact {
-                    summary: if p.fleet_observe {
-                        format!("Grant read-only Fleet Commander (fleet.observe) to Pilot device {id} ({ttl}s TTL)")
-                    } else {
-                        format!("Revoke Fleet Commander (fleet.observe) from Pilot device {id}")
-                    },
+                    summary,
                     affected_objects: vec![format!("pilot_device:{id}")],
                     affects_connections: false,
                     requires_restart: false,
@@ -1463,14 +1484,10 @@ impl App {
                         "device_id": id,
                         "fleet_observe": p.fleet_observe,
                         "ttl_secs": if p.fleet_observe { Some(ttl) } else { None },
+                        "fleet_operate": p.fleet_operate,
+                        "operate_ttl_secs": if p.fleet_operate == Some(true) { Some(op_ttl) } else { None },
                     }),
-                    warnings: if p.fleet_observe {
-                        vec![
-                            "Grants read-only Hub federation telemetry, Outpost health, endpoint catalog, and routing explain access to this specific device (excludes client DIRECT traffic and all secrets).".into(),
-                        ]
-                    } else {
-                        vec![]
-                    },
+                    warnings,
                 })
             }
             Action::ServiceProbesSet => {
@@ -2086,7 +2103,14 @@ impl App {
                 let now = federation::now();
                 let dev = self
                     .pilot_pairing
-                    .set_device_fleet_observe(id, p.fleet_observe, p.ttl_secs, now)
+                    .set_device_fleet_capabilities(
+                        id,
+                        p.fleet_observe,
+                        p.ttl_secs,
+                        p.fleet_operate,
+                        p.operate_ttl_secs,
+                        now,
+                    )
                     .map_err(domain_err)?;
                 Ok((
                     json!({
@@ -2094,6 +2118,9 @@ impl App {
                         "fleet_observe_enabled": dev.fleet_observe_enabled,
                         "fleet_observe_active": dev.is_fleet_observe_active(now),
                         "fleet_observe_expires_at": dev.fleet_observe_expires_at.and_then(v1::utc),
+                        "fleet_operate_enabled": dev.fleet_operate_enabled,
+                        "fleet_operate_active": dev.is_fleet_operate_active(now),
+                        "fleet_operate_expires_at": dev.fleet_operate_expires_at.and_then(v1::utc),
                     }),
                     None,
                     None,
@@ -2264,6 +2291,10 @@ struct PilotCapabilitiesPayload {
     fleet_observe: bool,
     #[serde(default)]
     ttl_secs: Option<i64>,
+    #[serde(default)]
+    fleet_operate: Option<bool>,
+    #[serde(default)]
+    operate_ttl_secs: Option<i64>,
 }
 
 #[derive(Deserialize)]

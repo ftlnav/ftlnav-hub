@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-hub"
-version = "0.1.0-rc.20"
+version = "0.1.0-rc.21"
 dependencies = [
  "anyhow",
  "axum",
@@ -2704,11 +2704,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "terminal-ui-cliclack"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "terminal-ui-contract"
-version = "0.2.0"
