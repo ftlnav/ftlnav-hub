@@ -212,12 +212,24 @@ fn routes(shared: Arc<Shared>) -> Router {
             post(native_service_probes),
         )
         .route(
+            ftlnav_spec::native_pairing::PILOT_PREFS_PATH,
+            post(native_pilot_prefs),
+        )
+        .route(
             ftlnav_spec::native_pairing::FLEET_SNAPSHOT_PATH,
             post(native_fleet_snapshot),
         )
         .route(
             ftlnav_spec::native_pairing::FLEET_EXPLAIN_PATH,
             post(native_fleet_explain),
+        )
+        .route(
+            ftlnav_spec::native_pairing::FLEET_OPERATE_PLAN_PATH,
+            post(native_fleet_operate_plan),
+        )
+        .route(
+            ftlnav_spec::native_pairing::FLEET_OPERATE_COMMIT_PATH,
+            post(native_fleet_operate_commit),
         )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -636,7 +648,7 @@ async fn native_fleet_snapshot(
         }
     };
     let now_ts = crate::federation::now();
-    let (dev, status_val, diag_val, endpoints_val, outpost_meta, attribution) = {
+    let (dev, status_val, diag_val, endpoints_val, users_val, devices_val, subs_val, outpost_meta, attribution) = {
         let mut app = shared.app.lock().await;
         let (hub_id, _) = app.hub_identity();
         let dev = match app
@@ -655,8 +667,37 @@ async fn native_fleet_snapshot(
         let endpoints_val = app
             .v2_read_sync(v2::Method::EndpointsList, &serde_json::json!({"limit": 200}))
             .unwrap_or_else(|_| serde_json::json!({"items": []}));
+        let can_operate = dev.is_fleet_operate_active(now_ts);
+        let (users_val, devices_val, subs_val) = if can_operate {
+            let u = app
+                .v2_read_sync(v2::Method::UsersList, &serde_json::json!({"limit": 100}))
+                .unwrap_or_else(|_| serde_json::json!({"items": []}));
+            let d = app
+                .v2_read_sync(v2::Method::DevicesList, &serde_json::json!({"limit": 200}))
+                .unwrap_or_else(|_| serde_json::json!({"items": []}));
+            let s = app
+                .v2_read_sync(v2::Method::SubscriptionsList, &serde_json::json!({"limit": 200}))
+                .unwrap_or_else(|_| serde_json::json!({"items": []}));
+            (u, d, s)
+        } else {
+            (
+                serde_json::json!({"items": []}),
+                serde_json::json!({"items": []}),
+                serde_json::json!({"items": []}),
+            )
+        };
         let (attribution, _known_devices, outpost_meta) = app.telemetry_topology_context();
-        (dev, status_val, diag_val, endpoints_val, outpost_meta, attribution)
+        (
+            dev,
+            status_val,
+            diag_val,
+            endpoints_val,
+            users_val,
+            devices_val,
+            subs_val,
+            outpost_meta,
+            attribution,
+        )
     };
 
     let raw_snap = shared
@@ -780,17 +821,21 @@ async fn native_fleet_snapshot(
         }));
     }
 
+    let can_operate = dev.is_fleet_operate_active(now_ts);
     Json(serde_json::json!({
         "version": ftlnav_spec::native_pairing::NATIVE_PAIRING_VERSION,
         "type": "fleet_observe_snapshot",
         "scope": "hub_federated_proxy_only",
-        "read_only": true,
+        "read_only": !can_operate,
         "excludes_client_direct": true,
         "direct_traffic_observable": false,
         "window": frame.window,
         "observed_at": ftlnav_ops::local_admin::utc(now_ts),
         "authorized_device_id": dev.device_id,
         "fleet_observe_expires_at": dev.fleet_observe_expires_at.and_then(ftlnav_ops::local_admin::utc),
+        "fleet_operate_authorized": can_operate,
+        "fleet_operate_expires_at": dev.fleet_operate_expires_at.and_then(ftlnav_ops::local_admin::utc),
+        "allowed_operate_actions": if can_operate { ftlnav_spec::native_pairing::FLEET_OPERATE_ALLOWED_ACTIONS } else { &[] },
         "hub": status_val,
         "diagnostics": {
             "active_grants": diag_val.get("active_grants").cloned().unwrap_or(serde_json::json!(0)),
@@ -806,9 +851,220 @@ async fn native_fleet_snapshot(
         },
         "outposts": outposts,
         "endpoints": endpoints_arr,
+        "users": users_val.get("items").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "devices": devices_val.get("items").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "subscriptions": subs_val.get("items").cloned().unwrap_or_else(|| serde_json::json!([])),
         "alerts": alerts,
     }))
     .into_response()
+}
+
+async fn native_pilot_prefs(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::PilotPrefsSyncRequest>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut app = shared.app.lock().await;
+    let (hub_id, _) = app.hub_identity();
+    match app
+        .pilot_pairing
+        .handle_pilot_prefs_sync(hub_id, frame, crate::federation::now())
+    {
+        Ok(ack) => Json(ack).into_response(),
+        Err((status, err)) => (status, Json(err)).into_response(),
+    }
+}
+
+async fn native_fleet_operate_plan(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::FleetOperatePlanRequest>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let now_ts = crate::federation::now();
+    let parsed_action: v2::Action = match serde_json::from_value(serde_json::json!(frame.action)) {
+        Ok(a) => a,
+        Err(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::Forbidden,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let (dev, rev, impact) = {
+        let mut app = shared.app.lock().await;
+        let (hub_id, _) = app.hub_identity();
+        let dev = match app
+            .pilot_pairing
+            .authorize_fleet_operate_plan(hub_id, &frame, now_ts)
+        {
+            Ok(d) => d,
+            Err((status, err)) => return (status, Json(err)).into_response(),
+        };
+        let rev = app.state_revision();
+        let impact = match app.v2_plan(parsed_action, frame.resource_id.as_deref(), &frame.payload) {
+            Ok(imp) => imp,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"code": e.code.as_str(), "message": e.message})),
+                )
+                    .into_response();
+            }
+        };
+        (dev, rev, impact)
+    };
+    let actor_id = format!("pilot-l2-{}", dev.device_id);
+    let plan_params = v2::PlanParams {
+        actor_id,
+        session_id: dev.device_id.to_string(),
+        action: parsed_action,
+        resource_id: frame.resource_id.clone(),
+        if_revision: Some(rev.clone()),
+        if_digest: None,
+        idempotency_key: format!("pilot-plan-{}", &frame.nonce[..24]),
+        payload: frame.payload.clone(),
+    };
+    let mut coord = shared.coordinator.lock().await;
+    match coord.create_plan(&plan_params, &rev, None, impact, v2::now_unix()) {
+        Ok(plan) => Json(serde_json::json!({
+            "version": ftlnav_spec::native_pairing::NATIVE_PAIRING_VERSION,
+            "type": "fleet_operate_plan",
+            "plan": plan,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"code": e.code.as_str(), "message": e.message})),
+        )
+            .into_response(),
+    }
+}
+
+async fn native_fleet_operate_commit(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<ftlnav_spec::native_pairing::FleetOperateCommitRequest>, JsonRejection>,
+) -> Response {
+    let frame = match body {
+        Ok(Json(v)) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                    ftlnav_spec::native_pairing::NativePairingErrorCode::InvalidRequest,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let now_ts = crate::federation::now();
+    // Strict lock order matching Local Admin v2: commit_lock -> app -> coordinator.
+    let _commit_guard = shared.commit_lock.lock().await;
+    let mut app = shared.app.lock().await;
+    let (hub_id, _) = app.hub_identity();
+    let dev = match app
+        .pilot_pairing
+        .authorize_fleet_operate_commit(hub_id, &frame, now_ts)
+    {
+        Ok(d) => d,
+        Err((status, err)) => return (status, Json(err)).into_response(),
+    };
+    let current_rev = app.state_revision();
+    let commit_params = v2::CommitParams {
+        actor_id: format!("pilot-l2-{}", dev.device_id),
+        session_id: dev.device_id.to_string(),
+        plan_id: frame.plan_id.clone(),
+        idempotency_key: format!("pilot-commit-{}", &frame.nonce[..24]),
+        expected_revision: Some(current_rev.clone()),
+        expected_digest: None,
+        confirm: frame.confirm_high_risk,
+    };
+    let ticket = {
+        let mut coord = shared.coordinator.lock().await;
+        match coord.prepare_commit(&commit_params, &current_rev, None, v2::now_unix()) {
+            Ok(v2::CommitReady::Replay(record)) => {
+                return Json(serde_json::json!({
+                    "version": ftlnav_spec::native_pairing::NATIVE_PAIRING_VERSION,
+                    "type": "fleet_operate_commit",
+                    "operation": record,
+                }))
+                .into_response();
+            }
+            Ok(v2::CommitReady::Execute(t)) => t,
+            Err(e) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"code": e.code.as_str(), "message": e.message})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if !ftlnav_spec::native_pairing::FLEET_OPERATE_ALLOWED_ACTIONS.contains(&ticket.action.as_str()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ftlnav_spec::native_pairing::ErrorFrame::new(
+                ftlnav_spec::native_pairing::NativePairingErrorCode::Forbidden,
+            )),
+        )
+            .into_response();
+    }
+    let exec = app.v2_execute_sync(ticket.action, ticket.resource_id.as_deref(), &ticket.payload);
+    let rev_after = app.state_revision();
+    let outcome = match exec {
+        Ok((summary, delivery, _binding)) => v2::CommitOutcome {
+            state: v2::OperationState::Succeeded,
+            revision_after: rev_after,
+            summary: Some(summary),
+            error: None,
+            delivery,
+        },
+        Err(err) => v2::CommitOutcome {
+            state: v2::OperationState::Failed,
+            revision_after: rev_after,
+            summary: None,
+            error: Some(err),
+            delivery: None,
+        },
+    };
+    let mut coord = shared.coordinator.lock().await;
+    match coord.record_outcome(&ticket, outcome, v2::now_unix()) {
+        Ok(record) => Json(serde_json::json!({
+            "version": ftlnav_spec::native_pairing::NATIVE_PAIRING_VERSION,
+            "type": "fleet_operate_commit",
+            "operation": record,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"code": e.code.as_str(), "message": e.message})),
+        )
+            .into_response(),
+    }
 }
 
 async fn native_fleet_explain(

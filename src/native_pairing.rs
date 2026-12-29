@@ -15,16 +15,19 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ftlnav_ops::local_admin as v1;
 use ftlnav_spec::native_pairing::{
-    BeginFrame, Binding, ChallengeFrame, ConfigFetchResponse, DeviceRef, ErrorFrame, FinishFrame,
-    FleetObserveSnapshotRequest, FleetRoutingExplainRequest, HubRef, InvitationFrame,
-    MAX_CHALLENGE_TTL_SECS, MAX_FLEET_OBSERVE_TTL_SECS, MAX_INVITATION_TTL_SECS,
-    MAX_PROOF_TTL_SECS, MAX_REAPPROVE_WINDOW_SECS, MAX_SESSION_TTL_SECS, NATIVE_PAIRING_VERSION,
-    NativePairingErrorCode, PairedFrame, ReadConfigFrame, ReportFrame, ReportOutcome,
-    RevisionFrame, ScopeEntry, ServiceProbeEntry, ServiceProbesSyncRequest, SessionFrame,
-    SessionRequestFrame, canonicalize_scope, default_service_probes, derive_comparison_code,
-    encode_invitation_carrier, generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8,
-    random_hex32, scope_sha256, sha256_hex, sign_frame, validate_canonical_origin,
-    validate_comparison_code, validate_device_ref, validate_hex32, validate_invitation_frame,
+    BeginFrame, Binding, ChallengeFrame, ConfigFetchResponse, DeviceRef, ErrorFrame,
+    FLEET_OPERATE_ALLOWED_ACTIONS, FinishFrame, FleetObserveSnapshotRequest,
+    FleetOperateCommitRequest, FleetOperatePlanRequest, FleetRoutingExplainRequest, HubRef,
+    InvitationFrame, MAX_CHALLENGE_TTL_SECS, MAX_FLEET_OBSERVE_TTL_SECS,
+    MAX_FLEET_OPERATE_TTL_SECS, MAX_INVITATION_TTL_SECS, MAX_PROOF_TTL_SECS,
+    MAX_REAPPROVE_WINDOW_SECS, MAX_SESSION_TTL_SECS, NATIVE_PAIRING_VERSION,
+    NativePairingErrorCode, PairedFrame, PilotPrefsSyncRequest, PilotSyncedPrefs, ReadConfigFrame,
+    ReportFrame, ReportOutcome, RevisionFrame, ScopeEntry, ServiceProbeEntry,
+    ServiceProbesSyncRequest, SessionFrame, SessionRequestFrame, canonicalize_scope,
+    default_service_probes, derive_comparison_code, encode_invitation_carrier,
+    generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8, random_hex32, scope_sha256,
+    sha256_hex, sign_frame, validate_canonical_origin, validate_comparison_code,
+    validate_device_ref, validate_hex32, validate_invitation_frame, validate_pilot_synced_prefs,
     validate_service_probes, validate_timestamp, validate_uuid_v4, verify_frame,
 };
 use ring::signature::Ed25519KeyPair;
@@ -116,6 +119,10 @@ pub struct PairedPilotDevice {
     pub fleet_observe_enabled: bool,
     #[serde(default)]
     pub fleet_observe_expires_at: Option<i64>,
+    #[serde(default)]
+    pub fleet_operate_enabled: bool,
+    #[serde(default)]
+    pub fleet_operate_expires_at: Option<i64>,
 }
 
 impl PairedPilotDevice {
@@ -123,6 +130,12 @@ impl PairedPilotDevice {
         !self.revoked
             && self.fleet_observe_enabled
             && self.fleet_observe_expires_at.map_or(true, |exp| now < exp)
+    }
+
+    pub fn is_fleet_operate_active(&self, now: i64) -> bool {
+        !self.revoked
+            && self.fleet_operate_enabled
+            && self.fleet_operate_expires_at.map_or(true, |exp| now < exp)
     }
 }
 
@@ -143,6 +156,10 @@ pub struct PilotPairingState {
     pub seen_nonces: BTreeMap<String, i64>,
     pub service_probes: Vec<ServiceProbeEntry>,
     pub service_probes_revision: u64,
+    #[serde(default)]
+    pub pilot_prefs: PilotSyncedPrefs,
+    #[serde(default)]
+    pub pilot_prefs_revision: u64,
 }
 
 pub struct IssuedInvitation {
@@ -503,8 +520,62 @@ impl PilotPairingStore {
         dev.revoked_at = Some(now);
         dev.fleet_observe_enabled = false;
         dev.fleet_observe_expires_at = None;
+        dev.fleet_operate_enabled = false;
+        dev.fleet_operate_expires_at = None;
         let cloned = dev.clone();
         self.state.sessions.retain(|_, s| s.device_id != device_id);
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn set_device_fleet_capabilities(
+        &mut self,
+        device_id: Uuid,
+        observe_enabled: bool,
+        observe_ttl_secs: Option<i64>,
+        operate_enabled: Option<bool>,
+        operate_ttl_secs: Option<i64>,
+        now: i64,
+    ) -> Result<PairedPilotDevice> {
+        let dev = self
+            .state
+            .devices
+            .get_mut(&device_id)
+            .context("unknown paired pilot device")?;
+        ensure!(
+            !dev.revoked,
+            "revoked pilot device cannot be granted fleet capabilities"
+        );
+        dev.fleet_observe_enabled = observe_enabled;
+        dev.fleet_observe_expires_at = if observe_enabled {
+            let clamped = observe_ttl_secs
+                .unwrap_or(7 * 86_400)
+                .clamp(300, MAX_FLEET_OBSERVE_TTL_SECS);
+            Some(now + clamped)
+        } else {
+            None
+        };
+        if let Some(op_en) = operate_enabled {
+            dev.fleet_operate_enabled = op_en;
+            dev.fleet_operate_expires_at = if op_en {
+                let clamped = operate_ttl_secs
+                    .unwrap_or(86_400)
+                    .clamp(300, MAX_FLEET_OPERATE_TTL_SECS);
+                // Granting Level 2 automatically ensures Level 1 observe is active.
+                if !dev.fleet_observe_enabled {
+                    dev.fleet_observe_enabled = true;
+                    dev.fleet_observe_expires_at = Some(now + clamped);
+                }
+                Some(now + clamped)
+            } else {
+                None
+            };
+        } else if !observe_enabled {
+            // Revoking Level 1 observe also revokes Level 2 operate.
+            dev.fleet_operate_enabled = false;
+            dev.fleet_operate_expires_at = None;
+        }
+        let cloned = dev.clone();
         self.persist()?;
         Ok(cloned)
     }
@@ -516,27 +587,7 @@ impl PilotPairingStore {
         ttl_secs: Option<i64>,
         now: i64,
     ) -> Result<PairedPilotDevice> {
-        let dev = self
-            .state
-            .devices
-            .get_mut(&device_id)
-            .context("unknown paired pilot device")?;
-        ensure!(
-            !dev.revoked,
-            "revoked pilot device cannot be granted fleet.observe capability"
-        );
-        dev.fleet_observe_enabled = enabled;
-        dev.fleet_observe_expires_at = if enabled {
-            let clamped = ttl_secs
-                .unwrap_or(7 * 86_400)
-                .clamp(300, MAX_FLEET_OBSERVE_TTL_SECS);
-            Some(now + clamped)
-        } else {
-            None
-        };
-        let cloned = dev.clone();
-        self.persist()?;
-        Ok(cloned)
+        self.set_device_fleet_capabilities(device_id, enabled, ttl_secs, None, None, now)
     }
 
     pub fn list_summary(&self, hub_id: Uuid, hub_origin: &str, now: i64) -> Value {
@@ -616,6 +667,9 @@ impl PilotPairingStore {
                     "fleet_observe_enabled": d.fleet_observe_enabled,
                     "fleet_observe_active": d.is_fleet_observe_active(now),
                     "fleet_observe_expires_at": d.fleet_observe_expires_at.and_then(v1::utc),
+                    "fleet_operate_enabled": d.fleet_operate_enabled,
+                    "fleet_operate_active": d.is_fleet_operate_active(now),
+                    "fleet_operate_expires_at": d.fleet_operate_expires_at.and_then(v1::utc),
                 })
             })
             .collect();
@@ -886,6 +940,8 @@ impl PilotPairingStore {
             last_report_at: None,
             fleet_observe_enabled: false,
             fleet_observe_expires_at: None,
+            fleet_operate_enabled: false,
+            fleet_operate_expires_at: None,
         };
         record.status = InvitationStatus::Consumed;
         let device_ref = DeviceRef {
@@ -1171,6 +1227,8 @@ impl PilotPairingStore {
 
         let fleet_observe_authorized = dev.is_fleet_observe_active(now);
         let fleet_observe_expires_at = dev.fleet_observe_expires_at;
+        let fleet_operate_authorized = dev.is_fleet_operate_active(now);
+        let fleet_operate_expires_at = dev.fleet_operate_expires_at;
         let mut rev_frame = RevisionFrame {
             version: NATIVE_PAIRING_VERSION,
             frame_type: "revision".to_string(),
@@ -1202,10 +1260,12 @@ impl PilotPairingStore {
             service_probes_revision: self.state.service_probes_revision,
             fleet_observe_authorized,
             fleet_observe_expires_at,
+            fleet_operate_authorized,
+            fleet_operate_expires_at,
         })
     }
 
-    fn verify_fleet_observe_common<T: Serialize>(
+    fn verify_authenticated_device_frame<T: Serialize>(
         &mut self,
         hub_id: Uuid,
         expected_type: &str,
@@ -1282,8 +1342,164 @@ impl PilotPairingStore {
         if session.device_id != dev.device_id || now >= session.expires_at {
             return Err(wire_err(StatusCode::GONE, NativePairingErrorCode::Expired));
         }
-        // Strict Level 1 least-privilege gate: normal paired devices NEVER see fleet data.
+        Ok(dev)
+    }
+
+    pub fn handle_pilot_prefs_sync(
+        &mut self,
+        hub_id: Uuid,
+        frame: PilotPrefsSyncRequest,
+        now: i64,
+    ) -> WireResult<Value> {
+        if frame.op != "get" && frame.op != "set" {
+            return Err(wire_err(
+                StatusCode::BAD_REQUEST,
+                NativePairingErrorCode::InvalidRequest,
+            ));
+        }
+        if frame.op == "set" {
+            let Some(ref p) = frame.prefs else {
+                return Err(wire_err(
+                    StatusCode::BAD_REQUEST,
+                    NativePairingErrorCode::InvalidRequest,
+                ));
+            };
+            validate_pilot_synced_prefs(p).map_err(|c| wire_err(StatusCode::BAD_REQUEST, c))?;
+        }
+        let _dev = self.verify_authenticated_device_frame(
+            hub_id,
+            "pilot_prefs_sync",
+            frame.version,
+            &frame.frame_type,
+            frame.hub_id,
+            frame.device_id,
+            frame.session_id,
+            frame.issued_at,
+            &frame.nonce,
+            &frame.signature,
+            &frame,
+            now,
+        )?;
+        if frame.op == "set"
+            && let Some(p) = frame.prefs
+        {
+            self.state.pilot_prefs = p;
+            self.state.pilot_prefs_revision = self.state.pilot_prefs_revision.saturating_add(1);
+            self.persist().map_err(|_| {
+                wire_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    NativePairingErrorCode::Unavailable,
+                )
+            })?;
+        }
+        Ok(json!({
+            "version": NATIVE_PAIRING_VERSION,
+            "type": "pilot_prefs_ack",
+            "pilot_prefs": self.state.pilot_prefs,
+            "pilot_prefs_revision": self.state.pilot_prefs_revision,
+        }))
+    }
+
+    fn verify_fleet_observe_common<T: Serialize>(
+        &mut self,
+        hub_id: Uuid,
+        expected_type: &str,
+        version: u8,
+        frame_type: &str,
+        frame_hub_id: Uuid,
+        device_id: Uuid,
+        session_id: Uuid,
+        issued_at: i64,
+        nonce: &str,
+        signature: &str,
+        frame: &T,
+        now: i64,
+    ) -> WireResult<PairedPilotDevice> {
+        let dev = self.verify_authenticated_device_frame(
+            hub_id,
+            expected_type,
+            version,
+            frame_type,
+            frame_hub_id,
+            device_id,
+            session_id,
+            issued_at,
+            nonce,
+            signature,
+            frame,
+            now,
+        )?;
         if !dev.is_fleet_observe_active(now) {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::Forbidden,
+            ));
+        }
+        Ok(dev)
+    }
+
+    pub fn authorize_fleet_operate_plan(
+        &mut self,
+        hub_id: Uuid,
+        frame: &FleetOperatePlanRequest,
+        now: i64,
+    ) -> WireResult<PairedPilotDevice> {
+        let dev = self.verify_authenticated_device_frame(
+            hub_id,
+            "fleet_operate_plan",
+            frame.version,
+            &frame.frame_type,
+            frame.hub_id,
+            frame.device_id,
+            frame.session_id,
+            frame.issued_at,
+            &frame.nonce,
+            &frame.signature,
+            frame,
+            now,
+        )?;
+        if !dev.is_fleet_operate_active(now) {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::Forbidden,
+            ));
+        }
+        if !FLEET_OPERATE_ALLOWED_ACTIONS.contains(&frame.action.as_str()) {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::Forbidden,
+            ));
+        }
+        Ok(dev)
+    }
+
+    pub fn authorize_fleet_operate_commit(
+        &mut self,
+        hub_id: Uuid,
+        frame: &FleetOperateCommitRequest,
+        now: i64,
+    ) -> WireResult<PairedPilotDevice> {
+        if frame.plan_id.trim().is_empty() || frame.plan_id.len() > 128 {
+            return Err(wire_err(
+                StatusCode::BAD_REQUEST,
+                NativePairingErrorCode::InvalidRequest,
+            ));
+        }
+        let dev = self.verify_authenticated_device_frame(
+            hub_id,
+            "fleet_operate_commit",
+            frame.version,
+            &frame.frame_type,
+            frame.hub_id,
+            frame.device_id,
+            frame.session_id,
+            frame.issued_at,
+            &frame.nonce,
+            &frame.signature,
+            frame,
+            now,
+        )?;
+        if !dev.is_fleet_operate_active(now) {
             return Err(wire_err(
                 StatusCode::FORBIDDEN,
                 NativePairingErrorCode::Forbidden,
@@ -1810,6 +2026,119 @@ mod tests {
             .authorize_fleet_observe_snapshot(hub_id, &fleet_req_revoked, now + 41)
             .unwrap_err();
         assert_eq!(revoked_fleet_err.0, StatusCode::FORBIDDEN);
+
+        // 8c. Fleet Commander Level 2 (fleet.operate) allowlist, grant, replay & 009-I pilot-prefs sync
+        let mut l2_denied = FleetOperatePlanRequest {
+            version: 1,
+            frame_type: "fleet_operate_plan".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 42,
+            nonce: random_hex32().unwrap(),
+            action: "subscription.edit".into(),
+            resource_id: Some(sub_id.to_string()),
+            payload: json!({"group_naming_preset": "star_wars"}),
+            signature: String::new(),
+        };
+        l2_denied.signature = sign_frame(&l2_denied, &dev_kp).unwrap();
+        assert_eq!(
+            reloaded
+                .authorize_fleet_operate_plan(hub_id, &l2_denied, now + 42)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Grant L2 operate for 3600s
+        reloaded
+            .set_device_fleet_capabilities(
+                paired.device.device_id,
+                true,
+                Some(3600),
+                Some(true),
+                Some(3600),
+                now + 43,
+            )
+            .unwrap();
+        // Forbidden non-allowlisted action (certificate.renew) MUST still be 403!
+        let mut l2_bad_action = FleetOperatePlanRequest {
+            version: 1,
+            frame_type: "fleet_operate_plan".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 44,
+            nonce: random_hex32().unwrap(),
+            action: "certificate.renew".into(),
+            resource_id: None,
+            payload: json!({}),
+            signature: String::new(),
+        };
+        l2_bad_action.signature = sign_frame(&l2_bad_action, &dev_kp).unwrap();
+        assert_eq!(
+            reloaded
+                .authorize_fleet_operate_plan(hub_id, &l2_bad_action, now + 44)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Allowlisted action succeeds and replay is rejected
+        let mut l2_ok = FleetOperatePlanRequest {
+            version: 1,
+            frame_type: "fleet_operate_plan".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 45,
+            nonce: random_hex32().unwrap(),
+            action: "subscription.edit".into(),
+            resource_id: Some(sub_id.to_string()),
+            payload: json!({"group_naming_preset": "star_wars"}),
+            signature: String::new(),
+        };
+        l2_ok.signature = sign_frame(&l2_ok, &dev_kp).unwrap();
+        assert!(
+            reloaded
+                .authorize_fleet_operate_plan(hub_id, &l2_ok, now + 45)
+                .is_ok()
+        );
+        assert_eq!(
+            reloaded
+                .authorize_fleet_operate_plan(hub_id, &l2_ok, now + 46)
+                .unwrap_err()
+                .1
+                .code,
+            NativePairingErrorCode::Replay
+        );
+
+        // 009-I Pilot prefs cloud sync roundtrip
+        let mut prefs_req = PilotPrefsSyncRequest {
+            version: 1,
+            frame_type: "pilot_prefs_sync".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 47,
+            nonce: random_hex32().unwrap(),
+            op: "set".into(),
+            prefs: Some(PilotSyncedPrefs {
+                dashboard_layout: Some(vec!["status".into(), "download".into(), "upload".into()]),
+                hidden_cards: vec![],
+                skin: Some("flight-hud".into()),
+                theme_mode: Some("oled".into()),
+                language: Some("zh-CN".into()),
+                custom_rule_overrides: vec!["DOMAIN-SUFFIX,openai.com,PROXY".into()],
+            }),
+            signature: String::new(),
+        };
+        prefs_req.signature = sign_frame(&prefs_req, &dev_kp).unwrap();
+        let pack = reloaded
+            .handle_pilot_prefs_sync(hub_id, prefs_req, now + 47)
+            .unwrap();
+        assert_eq!(pack["pilot_prefs_revision"], 1);
+        assert_eq!(pack["pilot_prefs"]["skin"], "flight-hud");
 
         // 9. 24h non-sliding reapprove ceiling
         let later = now + 15 + MAX_REAPPROVE_WINDOW_SECS + 10;
