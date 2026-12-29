@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-hub"
-version = "0.1.0-rc.19"
+version = "0.1.0-rc.20"
 dependencies = [
  "anyhow",
  "axum",
@@ -556,7 +556,6 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877#720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877"
 dependencies = [
  "anyhow",
  "axum",
@@ -586,7 +585,6 @@ dependencies = [
 [[package]]
 name = "ftlnav-spec"
 version = "1.0.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877#720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2706,3 +2704,11 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "terminal-ui-cliclack"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "terminal-ui-contract"
+version = "0.2.0"

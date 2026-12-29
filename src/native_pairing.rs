@@ -16,8 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use ftlnav_ops::local_admin as v1;
 use ftlnav_spec::native_pairing::{
     BeginFrame, Binding, ChallengeFrame, ConfigFetchResponse, DeviceRef, ErrorFrame, FinishFrame,
-    HubRef, InvitationFrame, MAX_CHALLENGE_TTL_SECS, MAX_INVITATION_TTL_SECS, MAX_PROOF_TTL_SECS,
-    MAX_REAPPROVE_WINDOW_SECS, MAX_SESSION_TTL_SECS, NATIVE_PAIRING_VERSION,
+    FleetObserveSnapshotRequest, FleetRoutingExplainRequest, HubRef, InvitationFrame,
+    MAX_CHALLENGE_TTL_SECS, MAX_FLEET_OBSERVE_TTL_SECS, MAX_INVITATION_TTL_SECS,
+    MAX_PROOF_TTL_SECS, MAX_REAPPROVE_WINDOW_SECS, MAX_SESSION_TTL_SECS, NATIVE_PAIRING_VERSION,
     NativePairingErrorCode, PairedFrame, ReadConfigFrame, ReportFrame, ReportOutcome,
     RevisionFrame, ScopeEntry, ServiceProbeEntry, ServiceProbesSyncRequest, SessionFrame,
     SessionRequestFrame, canonicalize_scope, default_service_probes, derive_comparison_code,
@@ -111,6 +112,18 @@ pub struct PairedPilotDevice {
     pub last_report_outcome: Option<ReportOutcome>,
     #[serde(default)]
     pub last_report_at: Option<i64>,
+    #[serde(default)]
+    pub fleet_observe_enabled: bool,
+    #[serde(default)]
+    pub fleet_observe_expires_at: Option<i64>,
+}
+
+impl PairedPilotDevice {
+    pub fn is_fleet_observe_active(&self, now: i64) -> bool {
+        !self.revoked
+            && self.fleet_observe_enabled
+            && self.fleet_observe_expires_at.map_or(true, |exp| now < exp)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -488,8 +501,40 @@ impl PilotPairingStore {
             .context("unknown paired pilot device")?;
         dev.revoked = true;
         dev.revoked_at = Some(now);
+        dev.fleet_observe_enabled = false;
+        dev.fleet_observe_expires_at = None;
         let cloned = dev.clone();
         self.state.sessions.retain(|_, s| s.device_id != device_id);
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn set_device_fleet_observe(
+        &mut self,
+        device_id: Uuid,
+        enabled: bool,
+        ttl_secs: Option<i64>,
+        now: i64,
+    ) -> Result<PairedPilotDevice> {
+        let dev = self
+            .state
+            .devices
+            .get_mut(&device_id)
+            .context("unknown paired pilot device")?;
+        ensure!(
+            !dev.revoked,
+            "revoked pilot device cannot be granted fleet.observe capability"
+        );
+        dev.fleet_observe_enabled = enabled;
+        dev.fleet_observe_expires_at = if enabled {
+            let clamped = ttl_secs
+                .unwrap_or(7 * 86_400)
+                .clamp(300, MAX_FLEET_OBSERVE_TTL_SECS);
+            Some(now + clamped)
+        } else {
+            None
+        };
+        let cloned = dev.clone();
         self.persist()?;
         Ok(cloned)
     }
@@ -568,6 +613,9 @@ impl PilotPairingStore {
                     "last_report_outcome": d.last_report_outcome,
                     "last_report_at": d.last_report_at.and_then(v1::utc),
                     "active_sessions": active_sessions,
+                    "fleet_observe_enabled": d.fleet_observe_enabled,
+                    "fleet_observe_active": d.is_fleet_observe_active(now),
+                    "fleet_observe_expires_at": d.fleet_observe_expires_at.and_then(v1::utc),
                 })
             })
             .collect();
@@ -836,6 +884,8 @@ impl PilotPairingStore {
             last_applied_revision: None,
             last_report_outcome: None,
             last_report_at: None,
+            fleet_observe_enabled: false,
+            fleet_observe_expires_at: None,
         };
         record.status = InvitationStatus::Consumed;
         let device_ref = DeviceRef {
@@ -1119,6 +1169,8 @@ impl PilotPairingStore {
             )
         };
 
+        let fleet_observe_authorized = dev.is_fleet_observe_active(now);
+        let fleet_observe_expires_at = dev.fleet_observe_expires_at;
         let mut rev_frame = RevisionFrame {
             version: NATIVE_PAIRING_VERSION,
             frame_type: "revision".to_string(),
@@ -1148,7 +1200,146 @@ impl PilotPairingStore {
             subscription_id: Some(dev.subscription_id),
             service_probes: self.effective_service_probes(),
             service_probes_revision: self.state.service_probes_revision,
+            fleet_observe_authorized,
+            fleet_observe_expires_at,
         })
+    }
+
+    fn verify_fleet_observe_common<T: Serialize>(
+        &mut self,
+        hub_id: Uuid,
+        expected_type: &str,
+        version: u8,
+        frame_type: &str,
+        frame_hub_id: Uuid,
+        device_id: Uuid,
+        session_id: Uuid,
+        issued_at: i64,
+        nonce: &str,
+        signature: &str,
+        frame: &T,
+        now: i64,
+    ) -> WireResult<PairedPilotDevice> {
+        if version != NATIVE_PAIRING_VERSION {
+            return Err(wire_err(
+                StatusCode::BAD_REQUEST,
+                NativePairingErrorCode::UnsupportedVersion,
+            ));
+        }
+        if frame_type != expected_type {
+            return Err(wire_err(
+                StatusCode::BAD_REQUEST,
+                NativePairingErrorCode::InvalidRequest,
+            ));
+        }
+        if frame_hub_id != hub_id {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::UntrustedHub,
+            ));
+        }
+        validate_uuid_v4(device_id)
+            .and_then(|_| validate_uuid_v4(session_id))
+            .and_then(|_| validate_hex32(nonce))
+            .and_then(|_| validate_timestamp(issued_at))
+            .map_err(|c| wire_err(StatusCode::BAD_REQUEST, c))?;
+        if (now - issued_at).abs() > MAX_PROOF_TTL_SECS {
+            return Err(wire_err(StatusCode::GONE, NativePairingErrorCode::Expired));
+        }
+        let dev = self
+            .state
+            .devices
+            .get(&device_id)
+            .cloned()
+            .ok_or_else(|| wire_err(StatusCode::FORBIDDEN, NativePairingErrorCode::Forbidden))?;
+        verify_frame(frame, signature, &dev.device_key)
+            .map_err(|c| wire_err(StatusCode::UNAUTHORIZED, c))?;
+        self.record_nonce_or_reject(dev.device_id, nonce, issued_at + MAX_PROOF_TTL_SECS, now)?;
+        self.persist().map_err(|_| {
+            wire_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                NativePairingErrorCode::Unavailable,
+            )
+        })?;
+        if dev.revoked {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::Revoked,
+            ));
+        }
+        if now >= dev.reapprove_at {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::ApprovalRequired,
+            ));
+        }
+        let session = self
+            .state
+            .sessions
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| wire_err(StatusCode::UNAUTHORIZED, NativePairingErrorCode::Expired))?;
+        if session.device_id != dev.device_id || now >= session.expires_at {
+            return Err(wire_err(StatusCode::GONE, NativePairingErrorCode::Expired));
+        }
+        // Strict Level 1 least-privilege gate: normal paired devices NEVER see fleet data.
+        if !dev.is_fleet_observe_active(now) {
+            return Err(wire_err(
+                StatusCode::FORBIDDEN,
+                NativePairingErrorCode::Forbidden,
+            ));
+        }
+        Ok(dev)
+    }
+
+    pub fn authorize_fleet_observe_snapshot(
+        &mut self,
+        hub_id: Uuid,
+        frame: &FleetObserveSnapshotRequest,
+        now: i64,
+    ) -> WireResult<PairedPilotDevice> {
+        self.verify_fleet_observe_common(
+            hub_id,
+            "fleet_observe_snapshot",
+            frame.version,
+            &frame.frame_type,
+            frame.hub_id,
+            frame.device_id,
+            frame.session_id,
+            frame.issued_at,
+            &frame.nonce,
+            &frame.signature,
+            frame,
+            now,
+        )
+    }
+
+    pub fn authorize_fleet_routing_explain(
+        &mut self,
+        hub_id: Uuid,
+        frame: &FleetRoutingExplainRequest,
+        now: i64,
+    ) -> WireResult<PairedPilotDevice> {
+        if frame.target.trim().is_empty() || frame.target.len() > 255 {
+            return Err(wire_err(
+                StatusCode::BAD_REQUEST,
+                NativePairingErrorCode::InvalidRequest,
+            ));
+        }
+        self.verify_fleet_observe_common(
+            hub_id,
+            "fleet_routing_explain",
+            frame.version,
+            &frame.frame_type,
+            frame.hub_id,
+            frame.device_id,
+            frame.session_id,
+            frame.issued_at,
+            &frame.nonce,
+            &frame.signature,
+            frame,
+            now,
+        )
     }
 
     pub fn handle_service_probes_sync(
@@ -1554,6 +1745,71 @@ mod tests {
         // Persisted across reload
         let reloaded_probes = PilotPairingStore::open(&root).unwrap();
         assert_eq!(reloaded_probes.effective_service_probes().len(), 14);
+
+        // 8b. Fleet Commander Level 1 (010-CMD fleet.observe) least-privilege gate, grant, replay & expiry
+        let mut fleet_req_denied = FleetObserveSnapshotRequest {
+            version: 1,
+            frame_type: "fleet_observe_snapshot".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 36,
+            nonce: random_hex32().unwrap(),
+            window: "24h".into(),
+            signature: String::new(),
+        };
+        fleet_req_denied.signature = sign_frame(&fleet_req_denied, &dev_kp).unwrap();
+        let denied_err = reloaded
+            .authorize_fleet_observe_snapshot(hub_id, &fleet_req_denied, now + 36)
+            .unwrap_err();
+        assert_eq!(denied_err.0, StatusCode::FORBIDDEN);
+        assert_eq!(denied_err.1.code, NativePairingErrorCode::Forbidden);
+
+        // Owner grants fleet.observe for 3600s -> allowed!
+        reloaded
+            .set_device_fleet_observe(paired.device.device_id, true, Some(3600), now + 37)
+            .unwrap();
+        let mut fleet_req_ok = FleetObserveSnapshotRequest {
+            version: 1,
+            frame_type: "fleet_observe_snapshot".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 38,
+            nonce: random_hex32().unwrap(),
+            window: "24h".into(),
+            signature: String::new(),
+        };
+        fleet_req_ok.signature = sign_frame(&fleet_req_ok, &dev_kp).unwrap();
+        let authed = reloaded
+            .authorize_fleet_observe_snapshot(hub_id, &fleet_req_ok, now + 38)
+            .unwrap();
+        assert!(authed.is_fleet_observe_active(now + 38));
+        // Replay rejected
+        let fleet_replay = reloaded
+            .authorize_fleet_observe_snapshot(hub_id, &fleet_req_ok, now + 39)
+            .unwrap_err();
+        assert_eq!(fleet_replay.1.code, NativePairingErrorCode::Replay);
+        // Owner revokes fleet.observe -> immediately 403 Forbidden again!
+        reloaded
+            .set_device_fleet_observe(paired.device.device_id, false, None, now + 40)
+            .unwrap();
+        let mut fleet_req_revoked = FleetObserveSnapshotRequest {
+            version: 1,
+            frame_type: "fleet_observe_snapshot".into(),
+            hub_id,
+            device_id: paired.device.device_id,
+            session_id: session.session_id,
+            issued_at: now + 41,
+            nonce: random_hex32().unwrap(),
+            window: "24h".into(),
+            signature: String::new(),
+        };
+        fleet_req_revoked.signature = sign_frame(&fleet_req_revoked, &dev_kp).unwrap();
+        let revoked_fleet_err = reloaded
+            .authorize_fleet_observe_snapshot(hub_id, &fleet_req_revoked, now + 41)
+            .unwrap_err();
+        assert_eq!(revoked_fleet_err.0, StatusCode::FORBIDDEN);
 
         // 9. 24h non-sliding reapprove ceiling
         let later = now + 15 + MAX_REAPPROVE_WINDOW_SECS + 10;

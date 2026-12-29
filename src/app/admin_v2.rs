@@ -1446,6 +1446,33 @@ impl App {
                     ],
                 })
             }
+            Action::PilotDeviceSetCapabilities => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: PilotCapabilitiesPayload = parse_params(payload)?;
+                let ttl = p.ttl_secs.unwrap_or(7 * 86_400);
+                Ok(PlanImpact {
+                    summary: if p.fleet_observe {
+                        format!("Grant read-only Fleet Commander (fleet.observe) to Pilot device {id} ({ttl}s TTL)")
+                    } else {
+                        format!("Revoke Fleet Commander (fleet.observe) from Pilot device {id}")
+                    },
+                    affected_objects: vec![format!("pilot_device:{id}")],
+                    affects_connections: false,
+                    requires_restart: false,
+                    diff: json!({
+                        "device_id": id,
+                        "fleet_observe": p.fleet_observe,
+                        "ttl_secs": if p.fleet_observe { Some(ttl) } else { None },
+                    }),
+                    warnings: if p.fleet_observe {
+                        vec![
+                            "Grants read-only Hub federation telemetry, Outpost health, endpoint catalog, and routing explain access to this specific device (excludes client DIRECT traffic and all secrets).".into(),
+                        ]
+                    } else {
+                        vec![]
+                    },
+                })
+            }
             Action::ServiceProbesSet => {
                 let p: ServiceProbesSetPayload = parse_params(payload)?;
                 ftlnav_spec::native_pairing::validate_service_probes(&p.service_probes).map_err(
@@ -2053,6 +2080,25 @@ impl App {
                     None,
                 ))
             }
+            Action::PilotDeviceSetCapabilities => {
+                let id = require_resource_uuid(resource_id)?;
+                let p: PilotCapabilitiesPayload = parse_params(payload)?;
+                let now = federation::now();
+                let dev = self
+                    .pilot_pairing
+                    .set_device_fleet_observe(id, p.fleet_observe, p.ttl_secs, now)
+                    .map_err(domain_err)?;
+                Ok((
+                    json!({
+                        "device_id": dev.device_id,
+                        "fleet_observe_enabled": dev.fleet_observe_enabled,
+                        "fleet_observe_active": dev.is_fleet_observe_active(now),
+                        "fleet_observe_expires_at": dev.fleet_observe_expires_at.and_then(v1::utc),
+                    }),
+                    None,
+                    None,
+                ))
+            }
             Action::ServiceProbesSet => {
                 let p: ServiceProbesSetPayload = parse_params(payload)?;
                 let (probes, revision) = self
@@ -2210,6 +2256,14 @@ struct PilotPairingIssuePayload {
 #[serde(deny_unknown_fields)]
 struct PilotApprovePayload {
     comparison_code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PilotCapabilitiesPayload {
+    fleet_observe: bool,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
 }
 
 #[derive(Deserialize)]
